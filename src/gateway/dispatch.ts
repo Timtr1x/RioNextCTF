@@ -167,9 +167,7 @@ export class DispatchGate {
     if (sent.pending) {
       return this.storage.store.transaction(() => {
         if (!this.invocations.markCas(invocationId, ["dispatching"], "running", { status: sent.execution_id })) return late();
-        this.storage.store.db
-          .prepare("UPDATE invocations SET external_id = ?, updated_at = datetime('now') WHERE id = ?")
-          .run(sent.execution_id, invocationId);
+        this.invocations.setExternalId(invocationId, sent.execution_id);
         const next = new Date(Date.now() + 2_000).toISOString();
         this.storage.registerOperation(req.lease.campaign_id, invocationId, sent.execution_id, "running");
         this.storage.updateOperationState(sent.execution_id, "running", next);
@@ -178,9 +176,7 @@ export class DispatchGate {
     }
     return this.storage.store.transaction(() => {
       if (!this.invocations.markCas(invocationId, ["dispatching", "running"], "completed")) return late();
-      this.storage.store.db
-        .prepare("UPDATE invocations SET external_id = ?, updated_at = datetime('now') WHERE id = ?")
-        .run(sent.execution_id, invocationId);
+      this.invocations.setExternalId(invocationId, sent.execution_id);
       this.storage.registerOperation(req.lease.campaign_id, invocationId, sent.execution_id, "completed");
       this.budget.settle(req.lease.campaign_id, invocationId, 1, 0, 0, 1, 0, 0);
       this.storage.releaseResourceLocksForInvocation(req.lease.campaign_id, invocationId);
@@ -493,6 +489,12 @@ export class DispatchGate {
     });
   }
 
+  /**
+   * Annotation-only archive for a callback that lost the CAS. It must not
+   * change state or budget_phase, and deliberately does not bump revision:
+   * the terminal writer's CAS token stays valid evidence of the row it saw,
+   * and a late answer can never invalidate an earlier revision guard.
+   */
   archiveLateResult(campaignId: string, invocationId: string, body: unknown): void {
     const inv = this.invocations.get(invocationId);
     if (String(inv.campaign_id) !== campaignId) throw new DomainError("cross_campaign_ref", "late result campaign mismatch", "denied");

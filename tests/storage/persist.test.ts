@@ -10,7 +10,7 @@ import { makeRuntimeConfig } from "../../src/contracts/config.ts";
 import { Engine } from "../../src/controller/engine.ts";
 import { loadAssessmentSpec, loadDemoSpec } from "../../src/eval/helpers.ts";
 import { ArtifactStore } from "../../src/storage/artifacts.ts";
-import { Store } from "../../src/storage/db.ts";
+import { LATEST_SCHEMA_VERSION, Store } from "../../src/storage/db.ts";
 import { StorageService } from "../../src/storage/service.ts";
 import { buildContextPack } from "../../src/context/builder.ts";
 
@@ -301,7 +301,7 @@ test("F23 repeat recovery does not duplicate events or step revision", () => {
   e.close();
 });
 
-test("F24 v2 database opens at schema 6 with rows intact", () => {  const dir = mkdtempSync(join(tmpdir(), "rn-f24-"));
+test("F24 v2 database opens at the latest schema with rows intact", () => {  const dir = mkdtempSync(join(tmpdir(), "rn-f24-"));
   const path = join(dir, "rionext.sqlite");
   mkdirSync(dir, { recursive: true });
   const db = new DatabaseSync(path);
@@ -357,7 +357,7 @@ test("F24 v2 database opens at schema 6 with rows intact", () => {  const dir = 
   ).run(Date.now() + 60_000, new Date().toISOString(), new Date().toISOString());
   db.close();
   const store = new Store(path);
-  assert.equal(store.schemaVersion(), 6);
+  assert.equal(store.schemaVersion(), LATEST_SCHEMA_VERSION);
   const camp = store.db.prepare("SELECT id, state FROM campaigns WHERE id = ?").get("camp_f24") as { id: string; state: string };
   assert.equal(camp.id, "camp_f24");
   assert.equal(camp.state, "created");

@@ -168,6 +168,7 @@ CREATE TABLE IF NOT EXISTS task_runs (
   finalize_attempted INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
+  finish_acceptance_json TEXT,
   FOREIGN KEY (campaign_id) REFERENCES campaigns(id)
 );
 
@@ -201,6 +202,8 @@ CREATE TABLE IF NOT EXISTS invocations (
   error_json TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 0,
+  budget_phase TEXT NOT NULL DEFAULT 'none',
   FOREIGN KEY (campaign_id) REFERENCES campaigns(id)
 );
 
@@ -362,6 +365,7 @@ CREATE TABLE IF NOT EXISTS budget_entries (
   resource TEXT NOT NULL,
   invocation_id TEXT,
   created_at TEXT NOT NULL,
+  details_json TEXT,
   UNIQUE (campaign_id, idempotency_key),
   FOREIGN KEY (campaign_id) REFERENCES campaigns(id)
 );

@@ -10,7 +10,7 @@ export const DURABILITY_NOTES = {
     "WAL + synchronous=NORMAL is durable across process crash on a functioning local volume; it is not a power-loss guarantee on all hardware. Do not copy the main DB file alone as a backup while WAL exists.",
 };
 
-export const LATEST_SCHEMA_VERSION = 6;
+export const LATEST_SCHEMA_VERSION = 7;
 
 export class Store {
   readonly db: DatabaseSync;
@@ -77,6 +77,10 @@ export class Store {
     if (v < 6) {
       this.migrateToV6();
     }
+    v = this.schemaVersion();
+    if (v < 7) {
+      this.migrateToV7();
+    }
   }
 
   private migrateToV3(): void {
@@ -108,6 +112,100 @@ export class Store {
     this.addColumn("task_runs", "controller_generation", "INTEGER");
     this.addColumn("invocations", "execution_handle", "TEXT");
     this.db.prepare("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(6, nowIso());
+  }
+
+  /**
+   * v7 lifecycle data: invocation revision + explicit budget phase, the
+   * awarded finish acceptance snapshot, and per-entry ledger details.
+   *
+   * Pre-v7 ledgers carry no phase column, only key-tagged entries. The backfill
+   * classifies them strictly from the existing keys — never from amounts, so
+   * no actual usage is inferred:
+   *
+   *   reserve key "<inv>"                     -> reserved
+   *   "liability:<inv>"                       -> liability
+   *   "settle:<inv>"                          -> settled
+   *   "reconcile:rec:<inv>" (or "reconcile:<inv>") -> reconciled
+   *   settle AND reconcile (both terminal authorities) -> legacy_review
+   *   settle AND liability without reconcile  -> legacy_review (two claims on
+   *                                              the same reservation)
+   *   non-terminal invocation, no entry       -> dispatching/running/uncertain
+   *                                              are legacy_review; a prepared
+   *                                              row stays "none" because every
+   *                                              send path reserves before it
+   *                                              may leave the process
+   *   terminal invocation, no entry           -> keep "none"; do not rewrite
+   *
+   * Conflicting history is surfaced for review, never auto-recalculated.
+   * DDL and the version row live in one transaction, and every step is
+   * idempotent, so an interrupted migration can be retried on next open.
+   */
+  private migrateToV7(): void {
+    this.transaction(() => {
+      this.addColumn("invocations", "revision", "INTEGER NOT NULL DEFAULT 0");
+      this.addColumn("invocations", "budget_phase", "TEXT NOT NULL DEFAULT 'none'");
+      this.addColumn("task_runs", "finish_acceptance_json", "TEXT");
+      this.addColumn("budget_entries", "details_json", "TEXT");
+      this.backfillInvocationBudgetPhases();
+      // BEGIN IMMEDIATE serializes two processes first-opening the same file.
+      // The loser re-runs the idempotent DDL/backfill after the winner commits,
+      // so its version insert must tolerate the row already being there.
+      this.db
+        .prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+        .run(7, nowIso());
+    });
+  }
+
+  /** Only rows still classified as "none" are touched: a retried migration
+   *  never rewrites a phase it already derived. */
+  private backfillInvocationBudgetPhases(): void {
+    this.db.exec(`
+      UPDATE invocations SET budget_phase = CASE
+        WHEN EXISTS (
+          SELECT 1 FROM budget_entries e
+          WHERE e.campaign_id = invocations.campaign_id
+            AND e.idempotency_key = 'settle:' || invocations.id
+        ) AND EXISTS (
+          SELECT 1 FROM budget_entries e
+          WHERE e.campaign_id = invocations.campaign_id
+            AND (e.idempotency_key = 'reconcile:rec:' || invocations.id
+              OR e.idempotency_key = 'reconcile:' || invocations.id)
+        ) THEN 'legacy_review'
+        WHEN EXISTS (
+          SELECT 1 FROM budget_entries e
+          WHERE e.campaign_id = invocations.campaign_id
+            AND e.idempotency_key = 'settle:' || invocations.id
+        ) AND EXISTS (
+          SELECT 1 FROM budget_entries e
+          WHERE e.campaign_id = invocations.campaign_id
+            AND e.idempotency_key = 'liability:' || invocations.id
+        ) THEN 'legacy_review'
+        WHEN EXISTS (
+          SELECT 1 FROM budget_entries e
+          WHERE e.campaign_id = invocations.campaign_id
+            AND e.idempotency_key = 'settle:' || invocations.id
+        ) THEN 'settled'
+        WHEN EXISTS (
+          SELECT 1 FROM budget_entries e
+          WHERE e.campaign_id = invocations.campaign_id
+            AND (e.idempotency_key = 'reconcile:rec:' || invocations.id
+              OR e.idempotency_key = 'reconcile:' || invocations.id)
+        ) THEN 'reconciled'
+        WHEN EXISTS (
+          SELECT 1 FROM budget_entries e
+          WHERE e.campaign_id = invocations.campaign_id
+            AND e.idempotency_key = 'liability:' || invocations.id
+        ) THEN 'liability'
+        WHEN EXISTS (
+          SELECT 1 FROM budget_entries e
+          WHERE e.campaign_id = invocations.campaign_id
+            AND e.idempotency_key = invocations.id
+        ) THEN 'reserved'
+        WHEN invocations.state IN ('dispatching', 'running', 'uncertain') THEN 'legacy_review'
+        ELSE invocations.budget_phase
+      END
+      WHERE invocations.budget_phase = 'none'
+    `);
   }
 
   private addColumn(table: string, name: string, decl: string): void {

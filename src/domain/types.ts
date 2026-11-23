@@ -53,6 +53,35 @@ export type InvocationState =
   | "uncertain"
   | "reconciled";
 
+/**
+ * Budget lifecycle of one invocation, recorded explicitly since v7.
+ *
+ * none          — prepared, or a terminal legacy row with no ledger history;
+ *                 no reservation has been recorded yet.
+ * reserved      — a reserve entry exists; the call may still be in flight.
+ * liability     — the reservation became an unknown-outcome liability.
+ * settled       — a settle entry proves the reservation was closed.
+ * reconciled    — a reconcile entry consumed the liability.
+ * legacy_review — pre-v7 data had conflicting terminal evidence, or a
+ *                 dispatching/running/uncertain invocation had no ledger
+ *                 history at all. Never recomputed automatically; a
+ *                 human/audit path must resolve it.
+ */
+export type BudgetPhase = "none" | "reserved" | "liability" | "settled" | "reconciled" | "legacy_review";
+
+export const BUDGET_PHASES: readonly BudgetPhase[] = [
+  "none",
+  "reserved",
+  "liability",
+  "settled",
+  "reconciled",
+  "legacy_review",
+];
+
+export function isBudgetPhase(value: unknown): value is BudgetPhase {
+  return typeof value === "string" && (BUDGET_PHASES as readonly string[]).includes(value);
+}
+
 export type FindingStatus = "suspected" | "validating" | "confirmed" | "refuted" | "stale" | "inconclusive";
 
 export type CoverageApplicability = "unknown" | "applicable" | "not_applicable";
@@ -400,6 +429,25 @@ export interface RunLease {
 }
 
 export type RenewResult = { renewed: true; deadline_ms: number } | { renewed: false; reason: string };
+
+/**
+ * Server-internal identity of one dispatched invocation. The identity is fixed
+ * before a request may leave the process; late callbacks and recovery queries
+ * must present the same identity to be accepted. It never appears in model
+ * tool parameters or HTTP bodies.
+ */
+export interface ExecutionIdentity {
+  invocation_id: string;
+  campaign_id: string;
+  run_id: string;
+  kind: InvocationKind;
+  fence: number;
+  cancel_epoch: number;
+  /** Adapter-assigned handle persisted before sending (v6+); null when unset. */
+  execution_handle: string | null;
+  /** Provider/container id, known only after the adapter accepted the call. */
+  external_id: string | null;
+}
 
 export const CAMPAIGN_TRANSITIONS: Record<CampaignState, CampaignState[]> = {
   created: ["active", "paused", "cancelled"],
