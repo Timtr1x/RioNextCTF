@@ -404,6 +404,48 @@ async function main(): Promise<void> {
         break;
       case "reconcile": {
         const inv = flagString(flags, "invocation");
+        const verdict = flagString(flags, "verdict");
+        if (verdict) {
+          if (!inv) throw new Error("reconcile --verdict requires --invocation <id>");
+          if (!["confirmed_not_sent", "confirmed_completed", "acknowledged_unknown"].includes(verdict)) {
+            throw new Error("--verdict must be confirmed_not_sent | confirmed_completed | acknowledged_unknown");
+          }
+          const numeric = (key: string): number | undefined => {
+            const raw = flags[key];
+            // A bare/empty flag is missing, not zero.
+            if (typeof raw !== "string" || raw.trim() === "") return undefined;
+            return Number(raw);
+          };
+          const actualKeys = ["actual-calls", "actual-tokens", "actual-cost-micro"] as const;
+          const hasActual = actualKeys.some((key) => flags[key] !== undefined);
+          const note = flagString(flags, "note") ?? "";
+          const basis = flagString(flags, "basis") ?? note;
+          const budgetArg = hasActual
+            ? {
+                actual: {
+                  calls: numeric("actual-calls"),
+                  tokens: numeric("actual-tokens"),
+                  cost: numeric("actual-cost-micro"),
+                },
+                basis,
+              }
+            : basis
+              ? { basis }
+              : undefined;
+          const adjudicated = engine.adjudicate(
+            id,
+            inv,
+            verdict as "confirmed_not_sent" | "confirmed_completed" | "acknowledged_unknown",
+            note,
+            budgetArg,
+          );
+          emit(
+            { adjudicate: adjudicated, invocation: inv, verdict },
+            json,
+            `adjudicate ${inv}: ${adjudicated.state}${adjudicated.budget_action ? ` budget=${adjudicated.budget_action}` : ""}`,
+          );
+          break;
+        }
         emit({ reconcile: await engine.reconcile(id, inv), invocation: inv ?? null }, json);
         break;
       }

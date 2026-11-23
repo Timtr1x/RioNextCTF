@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { HELP, parseArgs, resolveCampaignId } from "../../src/cli/args.ts";
 import { applyExecuteLimitFlags, applyFinalizationFlags, makeRuntimeConfig } from "../../src/contracts/config.ts";
+import { Engine } from "../../src/controller/engine.ts";
+import { loadDemoSpec } from "../../src/eval/helpers.ts";
+import { InvocationResolution } from "../../src/gateway/invocation-resolution.ts";
 import { formatList, formatProgress, formatStatus, formatVerify } from "../../src/cli/format.ts";
 
 test("parseArgs ? is help and help provider is a topic", () => {
@@ -160,4 +165,91 @@ test("formatProgress prints budget and recent calls", () => {
   assert.match(text, /model execute completed 57707 tok/);
   assert.match(text, /kali_run completed/);
   assert.match(text, /timeout/);
+});
+
+test("CLI reconcile takes an audited verdict with full actuals and rejects basis-only zero settlement", () => {
+  const dir = mkdtempSync(join(tmpdir(), "rn-cli-rec-"));
+  const campaignId = "cli-rec";
+  const seed = new Engine(makeRuntimeConfig(dir), { silent: true, maxCycles: 1 });
+  seed.createCampaign(loadDemoSpec(campaignId));
+  seed.storage.setCampaignState(campaignId, "active", { kind: "user", id: "t" });
+  const resolution = new InvocationResolution(seed.storage);
+  const run = seed.storage.claimDecideAsOwner(campaignId, "t")!;
+  const makeInvocation = (id: string) =>
+    resolution.prepareAndReserve({
+      id,
+      campaign_id: campaignId,
+      run_id: run.run_id,
+      kind: "tool",
+      purpose: "fx",
+      fence: run.fence,
+      cancel_epoch: 0,
+      reserved_calls: 1,
+      reserved_tokens: 100,
+    });
+  makeInvocation("inv_cli_1");
+  makeInvocation("inv_cli_2");
+  seed.storage.store.db
+    .prepare("UPDATE invocations SET state = 'completed' WHERE campaign_id = ?")
+    .run(campaignId);
+  seed.close();
+
+  const cli = join(process.cwd(), "dist/src/cli/index.js");
+  const ok = spawnSync(
+    process.execPath,
+    [
+      cli,
+      "reconcile",
+      campaignId,
+      "--invocation",
+      "inv_cli_1",
+      "--verdict",
+      "confirmed_completed",
+      "--actual-calls",
+      "1",
+      "--actual-tokens",
+      "37",
+      "--actual-cost-micro",
+      "0",
+      "--basis",
+      "provider log",
+      "--data-dir",
+      dir,
+      "--json",
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(ok.status, 0, ok.stderr + ok.stdout);
+  const parsed = JSON.parse(ok.stdout) as { adjudicate: { state: string; budget_phase?: string; budget_action?: string } };
+  assert.equal(parsed.adjudicate.budget_phase, "settled");
+  assert.equal(parsed.adjudicate.budget_action, "adjudicated");
+
+  const inspect = new Engine(makeRuntimeConfig(dir), { silent: true, maxCycles: 1 });
+  assert.equal(Number(inspect.invocations.get("inv_cli_1").actual_tokens), 37);
+  const account = inspect.storage.store.db
+    .prepare("SELECT spent_tokens FROM budget_accounts WHERE campaign_id = ?")
+    .get(campaignId) as { spent_tokens: number };
+  assert.equal(Number(account.spent_tokens), 37);
+  inspect.close();
+
+  const bad = spawnSync(
+    process.execPath,
+    [
+      cli,
+      "reconcile",
+      campaignId,
+      "--invocation",
+      "inv_cli_2",
+      "--verdict",
+      "confirmed_completed",
+      "--basis",
+      "provider log only",
+      "--data-dir",
+      dir,
+      "--json",
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(bad.status, 2);
+  assert.match(bad.stderr, /adjudication_actual_required/);
 });

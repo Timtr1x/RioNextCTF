@@ -116,6 +116,12 @@ Campaign:
   rionext hint [id] --text <hint>
   rionext revise-budget [id] --max-calls N --max-tokens N
   rionext explain-step [id] --step <step_id>
+  rionext reconcile [id] --invocation <inv_id>
+  rionext reconcile [id] --invocation <inv_id> --verdict <v> --basis <why>
+       [--actual-calls N --actual-tokens N --actual-cost-micro N]
+       v = confirmed_not_sent | confirmed_completed | acknowledged_unknown
+       All three --actual-* values are required together for confirmed_*
+       budget decisions; missing values are never treated as zero.
 
 Inspect:
 

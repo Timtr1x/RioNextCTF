@@ -6,6 +6,11 @@ export interface DockerExecResult {
   stderr: string;
   code: number;
   timedOut: boolean;
+  /** The host client was killed by an AbortSignal; this proves nothing about
+   *  the process inside the container (C14). */
+  aborted?: boolean;
+  /** The docker CLI itself could not be spawned. */
+  spawnFailed?: boolean;
 }
 
 export interface DockerRunOpts {
@@ -51,9 +56,10 @@ export class ProcessDockerCli implements DockerCli {
       input: opts?.input,
     });
     const timedOut = r.error?.name === "ETIMEDOUT" || /ETIMEDOUT/.test(String(r.error ?? ""));
+    const spawnFailed = r.error != null && !timedOut;
     const stdout = String(r.stdout ?? "").slice(0, maxBytes);
     const stderr = String(r.stderr ?? "").slice(0, maxBytes);
-    return { stdout, stderr, code: r.status ?? (timedOut ? 124 : 1), timedOut };
+    return { stdout, stderr, code: r.status ?? (timedOut ? 124 : 1), timedOut, spawnFailed };
   }
 
   runAsync(argv: string[], opts?: DockerRunOpts): Promise<DockerExecResult> {
@@ -72,6 +78,8 @@ export class ProcessDockerCli implements DockerCli {
       let stdout = "";
       let stderr = "";
       let timedOut = false;
+      let aborted = false;
+      let spawnFailed = false;
       let settled = false;
       const finish = (code: number | null): void => {
         if (settled) return;
@@ -83,9 +91,12 @@ export class ProcessDockerCli implements DockerCli {
           stderr: stderr.slice(0, maxBytes),
           code: code ?? (timedOut ? 124 : 1),
           timedOut,
+          aborted,
+          spawnFailed,
         });
       };
       const onAbort = (): void => {
+        aborted = true;
         try {
           child.kill("SIGKILL");
         } catch {
@@ -94,7 +105,11 @@ export class ProcessDockerCli implements DockerCli {
       };
       const timer = setTimeout(() => {
         timedOut = true;
-        onAbort();
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // already gone
+        }
       }, timeoutMs);
       timer.unref();
       child.stdout.on("data", (d) => {
@@ -105,7 +120,10 @@ export class ProcessDockerCli implements DockerCli {
         stderr += String(d);
         if (stderr.length > maxBytes) stderr = stderr.slice(0, maxBytes);
       });
-      child.on("error", () => finish(null));
+      child.on("error", () => {
+        spawnFailed = true;
+        finish(null);
+      });
       child.on("close", (code) => finish(code));
       if (opts?.signal) {
         if (opts.signal.aborted) onAbort();

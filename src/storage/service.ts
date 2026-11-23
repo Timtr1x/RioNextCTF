@@ -721,7 +721,13 @@ export class StorageService {
       | { admission_open: number; state: string; cancel_epoch: number }
       | undefined;
     if (!row) return false;
-    return row.admission_open === 1 && row.state !== "cancelled" && row.state !== "paused" && row.state !== "completed";
+    return (
+      row.admission_open === 1 &&
+      row.state !== "cancelled" &&
+      row.state !== "paused" &&
+      row.state !== "completed" &&
+      row.state !== "blocked"
+    );
   }
 
   submit(

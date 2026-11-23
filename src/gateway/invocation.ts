@@ -28,6 +28,8 @@ export interface InvocationRecord {
 export interface InvocationCasExpectation {
   expectedRevision?: number;
   fromPhases?: readonly BudgetPhase[];
+  /** Budget-only annotations keep the existing error_json (audit reason). */
+  keepError?: boolean;
 }
 
 function budgetPhaseFromExtra(extra: Record<string, unknown> | undefined): BudgetPhase | null {
@@ -193,25 +195,27 @@ export class InvocationBook {
     }
     const guardSql = guards.length > 0 ? ` AND ${guards.join(" AND ")}` : "";
     const placeholders = fromStates.map(() => "?").join(",");
+    const errorAssignment = expect.keepError ? "error_json = error_json" : "error_json = ?";
+    const params: (string | number | null)[] = [
+      toState,
+      String(extra?.status ?? toState),
+      ...(expect.keepError ? [] : [extra?.error ? JSON.stringify(extra.error) : null]),
+      actualTokens,
+      actualCost,
+      budgetPhase,
+      nowIso(),
+      id,
+      ...fromStates,
+      ...guardParams,
+    ];
     const row = this.storage.store.db
       .prepare(
-        `UPDATE invocations SET state = ?, status = ?, error_json = ?,
+        `UPDATE invocations SET state = ?, status = ?, ${errorAssignment},
            actual_tokens = COALESCE(?, actual_tokens), actual_cost = COALESCE(?, actual_cost),
            budget_phase = COALESCE(?, budget_phase), revision = revision + 1, updated_at = ?
          WHERE id = ? AND state IN (${placeholders})${guardSql}`,
       )
-      .run(
-        toState,
-        String(extra?.status ?? toState),
-        extra?.error ? JSON.stringify(extra.error) : null,
-        actualTokens,
-        actualCost,
-        budgetPhase,
-        nowIso(),
-        id,
-        ...fromStates,
-        ...guardParams,
-      );
+      .run(...params);
     return Number(row.changes) > 0;
   }
 

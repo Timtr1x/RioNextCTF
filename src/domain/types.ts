@@ -347,6 +347,17 @@ export const EVENT_TYPES = [
   "run.finish_acceptance_rejected",
   "invocation.prepared",
   "invocation.dispatched",
+  // C12–C13: the invocation-resolution authority records every budget phase
+  // move and every refused/conflicting late claim explicitly.
+  "invocation.budget_liability",
+  "invocation.budget_settled",
+  "invocation.budget_conflict",
+  "invocation.budget_adjudicated",
+  "invocation.budget_review_resolved",
+  "invocation.budget_already_closed",
+  "invocation.usage_settled",
+  "invocation.usage_observed",
+  "invocation.usage_rejected",
   "observation.recorded",
   "fact.accepted",
   "fact.invalidated",
@@ -467,7 +478,9 @@ export const CAMPAIGN_TRANSITIONS: Record<CampaignState, CampaignState[]> = {
   budget_paused: ["active", "paused", "awaiting_verify", "cancelled"],
   paused: ["active", "cancelled"],
   awaiting_verify: ["active", "paused", "closing", "cancelled"],
-  closing: ["completed", "active", "cancelled"],
+  // closing -> blocked is a durable park for an ordinary close that can never
+  // succeed without an audited intervention (legacy_review / unclosed budget).
+  closing: ["completed", "active", "blocked", "cancelled"],
   completed: [],
   cancelled: [],
 };

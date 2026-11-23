@@ -9,7 +9,7 @@ import { DomainError } from "../domain/errors.ts";
 import type { CampaignSpec, CampaignState, ControllerLease, RunLease, TaskOutcome } from "../domain/types.ts";
 import { decideChooser, executeChooser } from "../eval/demo-policy.ts";
 import { Semaphore } from "../gateway/semaphore.ts";
-import { commitCompletion, enterClosing } from "./close.ts";
+import { commitCompletion, enterClosing, isPermanentCloseBlocker, parkUnclosable } from "./close.ts";
 import { RunScope } from "./run-scope.ts";
 import { BudgetLedger } from "../gateway/budget-ledger.ts";
 import { DispatchGate } from "../gateway/dispatch.ts";
@@ -241,6 +241,10 @@ export class Engine {
       this.log(`campaign ${campaignId} is awaiting_verify; use verify-goal --accept or --reject`);
       return;
     }
+    if (camp0.state === "blocked") {
+      this.log(`campaign ${campaignId} is parked blocked; resolve its audit blocker and resume`);
+      return;
+    }
     await this.pollOperations(campaignId);
     await this.runLoop(campaignId);
   }
@@ -339,7 +343,8 @@ export class Engine {
         const { H } = enterClosing(this, campaignId);
         const committed = commitCompletion(this, campaignId, H);
         if (!committed.ok) {
-          this.storage.setCampaignState(campaignId, "active", { kind: "controller", id: "engine" });
+          if (isPermanentCloseBlocker(committed.reason)) parkUnclosable(this, campaignId, committed.reason);
+          else this.storage.setCampaignState(campaignId, "active", { kind: "controller", id: "engine" });
         }
       }
       const camp = this.storage.getCampaign(campaignId);
@@ -382,8 +387,9 @@ export class Engine {
     invocationId: string,
     verdict: "confirmed_not_sent" | "confirmed_completed" | "acknowledged_unknown",
     note: string,
-  ): { state: string } {
-    return this.dispatchGate.adjudicate(campaignId, invocationId, verdict, note, { kind: "user", id: "cli" });
+    budget?: { actual?: { calls?: number; tokens?: number; cost?: number }; basis?: string },
+  ): { state: string; budget_phase?: string; budget_action?: string } {
+    return this.dispatchGate.adjudicate(campaignId, invocationId, verdict, note, { kind: "user", id: "cli" }, budget);
   }
 
   async pollOperations(
@@ -472,7 +478,15 @@ export class Engine {
 
     for (let i = 0; i < maxCycles; i++) {
       const camp = this.storage.getCampaign(campaignId);
-      if (camp.state === "cancelled" || camp.state === "completed" || camp.state === "paused" || camp.state === "awaiting_verify") break;
+      if (
+        camp.state === "cancelled" ||
+        camp.state === "completed" ||
+        camp.state === "paused" ||
+        camp.state === "awaiting_verify" ||
+        camp.state === "blocked"
+      ) {
+        break;
+      }
       const polled = await this.pollOperations(campaignId);
       // Periodic reclamation, not only at start: revoke expired runs and settle
       // persisted finishes so crashed workers cannot occupy slots forever (L18).
@@ -594,6 +608,12 @@ export class Engine {
         this.storage.consumeReviewedEvents(campaignId);
         const committed = commitCompletion(this, campaignId, H);
         if (!committed.ok) {
+          if (isPermanentCloseBlocker(committed.reason)) {
+            // legacy_review / unclosed budget / unresolved uncertainty cannot
+            // clear by re-entering closing next cycle. Park once and stop.
+            parkUnclosable(this, campaignId, committed.reason);
+            break;
+          }
           const now = this.storage.getCampaign(campaignId);
           if (now.state === "closing") {
             this.storage.setCampaignState(campaignId, "active", { kind: "controller", id: "engine" });

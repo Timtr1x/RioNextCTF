@@ -6,6 +6,13 @@ import { isKaliPayload } from "../tools/kali-adapter.ts";
 import { isLoopbackHost, parseDestination } from "../tools/egress.ts";
 import type { BudgetLedger } from "./budget-ledger.ts";
 import type { InvocationBook } from "./invocation.ts";
+import {
+  InvocationResolution,
+  type BudgetAdjudication,
+  type BudgetAmounts,
+  type BudgetUsage,
+  type ResolutionEvent,
+} from "./invocation-resolution.ts";
 import type { StorageService } from "../storage/service.ts";
 
 export function envLockKeys(campaignId: string, payload: unknown, runId?: string): string[] {
@@ -49,18 +56,62 @@ export interface DispatchResult {
   late?: boolean;
 }
 
+/**
+ * Optional audited budget decision that accompanies a manual adjudication.
+ * Required for legacy_review and for a terminal invocation whose budget phase
+ * is still reserved/liability; no zero release happens without a basis.
+ */
+export interface AdjudicationBudget {
+  actual?: BudgetUsage;
+  basis?: string;
+}
+
+export interface AdjudicationResult {
+  state: string;
+  budget_phase?: string;
+  budget_action?: string;
+}
+
+function reservedOf(row: Record<string, unknown>): BudgetAmounts {
+  return {
+    calls: Number(row.reserved_calls ?? 0),
+    tokens: Number(row.reserved_tokens ?? 0),
+    cost: Number(row.reserved_cost ?? 0),
+  };
+}
+
+function asUsage(amounts: BudgetAmounts): BudgetUsage {
+  return { calls: amounts.calls, tokens: amounts.tokens, cost: amounts.cost };
+}
+
+function noCharge(): BudgetAmounts {
+  return { calls: 0, tokens: 0, cost: 0 };
+}
+
+function atLeastOneCall(amounts: BudgetAmounts): BudgetAmounts {
+  return { calls: amounts.calls > 0 ? amounts.calls : 1, tokens: 0, cost: 0 };
+}
+
 export class DispatchGate {
+  private readonly resolution: InvocationResolution;
+
   constructor(
     private readonly storage: StorageService,
     private readonly budget: BudgetLedger,
     private readonly invocations: InvocationBook,
     private readonly adapter: EffectAdapter,
-  ) {}
+  ) {
+    this.resolution = new InvocationResolution(storage);
+  }
 
   dispatch(req: DispatchRequest): DispatchResult {
     const permit = this.permit(req);
     if (!permit.ok) {
       return { status: "rejected", reason: permit.reason, invocation_id: permit.invocation_id };
+    }
+    const began = this.resolution.beginSend(permit.invocation_id, { emitDispatchEvent: false });
+    if (!began.committed) {
+      return this.notSentAfterRecovery(permit.invocation_id, began.reason);
     }
     try {
       return this.afterSend(req, permit.invocation_id, this.adapter.send(permit.invocation_id, req.payload));
@@ -79,12 +130,30 @@ export class DispatchGate {
     if (!permit.ok) {
       return { status: "rejected", reason: permit.reason, invocation_id: permit.invocation_id };
     }
+    const began = this.resolution.beginSend(permit.invocation_id, { emitDispatchEvent: false });
+    if (!began.committed) {
+      return this.notSentAfterRecovery(permit.invocation_id, began.reason);
+    }
     try {
       const sent = await this.adapter.sendAsync(permit.invocation_id, req.payload, req.signal);
       return this.afterSend(req, permit.invocation_id, sent);
     } catch (err) {
       return this.sendFailed(req, permit.invocation_id, err);
     }
+  }
+
+  /**
+   * The pre-send CAS lost: recovery already released or converted this
+   * reservation (or another terminal writer won). Nothing is sent and nothing
+   * is settled again; the caller only reports the outcome.
+   */
+  private notSentAfterRecovery(invocationId: string, reason = "already_settled"): DispatchResult {
+    const row = this.invocations.get(invocationId);
+    const state = String(row.state);
+    if (state === "uncertain" || state === "dispatching" || state === "running") {
+      return { status: "in_flight", reason, invocation_id: invocationId };
+    }
+    return { status: "rejected", reason, invocation_id: invocationId };
   }
 
   /** Linearization point: dispatching is written in the same transaction that
@@ -128,7 +197,7 @@ export class DispatchGate {
       // a crash the recovery path can query by handle even without a receipt.
       const invId = newId("inv");
       const desc = this.adapter.describe?.(invId, req.payload) ?? defaultDescriptor(invId);
-      const inv = this.invocations.prepare({
+      const inv = this.resolution.prepareAndReserve({
         id: invId,
         campaign_id: req.lease.campaign_id,
         run_id: req.lease.run_id,
@@ -147,8 +216,11 @@ export class DispatchGate {
           }
         }
       }
-      this.budget.reserve(req.lease.campaign_id, inv.id, 1, 0, 0);
-      this.invocations.mark(inv.id, "dispatching");
+      if (!this.resolution.beginDispatch(inv.id)) {
+        // The freshly inserted row cannot be terminal; failing here means the
+        // permit transaction must roll back rather than send unowned.
+        throw new DomainError("dispatch_race", "invocation could not enter dispatching", "protocol_error");
+      }
       return { ok: true as const, invocation_id: inv.id };
     });
   }
@@ -160,63 +232,100 @@ export class DispatchGate {
    * late answer only annotates evidence and never settles a second time.
    */
   private afterSend(req: DispatchRequest, invocationId: string, sent: { execution_id: string; pending?: boolean }): DispatchResult {
+    const row = this.invocations.get(invocationId);
     const late = (): DispatchResult => {
-      this.archiveLateResult(req.lease.campaign_id, invocationId, { execution_id: sent.execution_id, pending: sent.pending ?? false });
       return { status: "sent", invocation_id: invocationId, execution_id: sent.execution_id, pending: sent.pending, late: true };
     };
     if (sent.pending) {
-      return this.storage.store.transaction(() => {
-        if (!this.invocations.markCas(invocationId, ["dispatching"], "running", { status: sent.execution_id })) return late();
-        this.invocations.setExternalId(invocationId, sent.execution_id);
-        const next = new Date(Date.now() + 2_000).toISOString();
-        this.storage.registerOperation(req.lease.campaign_id, invocationId, sent.execution_id, "running");
-        this.storage.updateOperationState(sent.execution_id, "running", next);
-        return { status: "sent", invocation_id: invocationId, execution_id: sent.execution_id, pending: true } as DispatchResult;
+      const committed = this.resolution.commit({
+        invocationId,
+        campaignId: req.lease.campaign_id,
+        fromStates: ["dispatching", "running"],
+        toState: "running",
+        status: sent.execution_id,
+        executionId: sent.execution_id,
+        budget: { action: "keep" },
+        operation: {
+          executionId: sent.execution_id,
+          state: "running",
+          nextPollAt: new Date(Date.now() + 2_000).toISOString(),
+        },
+        lateBody: { execution_id: sent.execution_id, pending: true, note: "late pending receipt" },
       });
+      if (!committed.committed) return late();
+      return { status: "sent", invocation_id: invocationId, execution_id: sent.execution_id, pending: true };
     }
-    return this.storage.store.transaction(() => {
-      if (!this.invocations.markCas(invocationId, ["dispatching", "running"], "completed")) return late();
-      this.invocations.setExternalId(invocationId, sent.execution_id);
-      this.storage.registerOperation(req.lease.campaign_id, invocationId, sent.execution_id, "completed");
-      this.budget.settle(req.lease.campaign_id, invocationId, 1, 0, 0, 1, 0, 0);
-      this.storage.releaseResourceLocksForInvocation(req.lease.campaign_id, invocationId);
-      return { status: "sent", invocation_id: invocationId, execution_id: sent.execution_id } as DispatchResult;
+    const reserved = reservedOf(row);
+    const committed = this.resolution.commit({
+      invocationId,
+      campaignId: req.lease.campaign_id,
+      fromStates: ["dispatching", "running", "uncertain"],
+      toState: "completed",
+      executionId: sent.execution_id,
+      budget: {
+        action: "auto",
+        reserved: asUsage(reserved),
+        actual: asUsage(atLeastOneCall(reserved)),
+        source: "dispatch.completed",
+      },
+      operation: { executionId: sent.execution_id, state: "completed" },
+      releaseLocks: true,
+      lateBody: { execution_id: sent.execution_id, note: "late completion receipt" },
     });
+    if (!committed.committed) return late();
+    return { status: "sent", invocation_id: invocationId, execution_id: sent.execution_id };
   }
 
   /** Terminal settlement for an adapter failure. Public so late callbacks and
    *  recovery flows share the same CAS commit as the normal path (P1-03). */
   sendFailed(req: DispatchRequest, invocationId: string, err: unknown): DispatchResult {
+    const row = this.invocations.get(invocationId);
+    const reserved = reservedOf(row);
     if (
       err instanceof DomainError &&
       (err.category === "denied" || err.category === "invalid_input" || err.category === "protocol_error")
     ) {
-      return this.storage.store.transaction(() => {
-        if (!this.invocations.markCas(invocationId, ["dispatching", "running"], "failed_known", { error: String(err) })) {
-          this.archiveLateResult(req.lease.campaign_id, invocationId, { error: String(err), note: "already settled" });
-          return { status: "rejected", reason: "already_settled", invocation_id: invocationId } as DispatchResult;
-        }
-        this.budget.settle(req.lease.campaign_id, invocationId, 1, 0, 0, 1, 0, 0);
-        this.storage.releaseResourceLocksForInvocation(req.lease.campaign_id, invocationId);
-        return { status: "rejected", reason: `${err.code}:${err.message}`, invocation_id: invocationId } as DispatchResult;
+      const committed = this.resolution.commit({
+        invocationId,
+        campaignId: req.lease.campaign_id,
+        fromStates: ["dispatching", "running"],
+        toState: "failed_known",
+        error: String(err),
+        budget: {
+          action: "auto",
+          reserved: asUsage(reserved),
+          actual: asUsage(atLeastOneCall(reserved)),
+          source: "dispatch.failed_known",
+        },
+        releaseLocks: true,
+        lateBody: { error: String(err), note: "late known failure" },
       });
-    }
-    return this.storage.store.transaction(() => {
-      if (!this.invocations.markCas(invocationId, ["dispatching", "running"], "uncertain", { error: String(err) })) {
-        this.archiveLateResult(req.lease.campaign_id, invocationId, { error: String(err), note: "already settled" });
-        return { status: "in_flight", reason: "already_settled", invocation_id: invocationId } as DispatchResult;
+      if (!committed.committed) {
+        return { status: "rejected", reason: "already_settled", invocation_id: invocationId };
       }
-      this.budget.markLiability(req.lease.campaign_id, invocationId, 1, 0, 0);
-      return { status: "in_flight", reason: String(err), invocation_id: invocationId } as DispatchResult;
+      return { status: "rejected", reason: `${err.code}:${err.message}`, invocation_id: invocationId };
+    }
+    const committed = this.resolution.commit({
+      invocationId,
+      campaignId: req.lease.campaign_id,
+      fromStates: ["dispatching", "running"],
+      toState: "uncertain",
+      error: String(err),
+      budget: { action: "liability", reserved: asUsage(reserved), source: "dispatch.uncertain" },
+      lateBody: { error: String(err), note: "late transport failure" },
     });
+    if (!committed.committed) {
+      return { status: "in_flight", reason: "already_settled", invocation_id: invocationId };
+    }
+    return { status: "in_flight", reason: String(err), invocation_id: invocationId };
   }
 
   /** Record dispatching without sending. Used to simulate crash after permit, before adapter. */
   markDispatchingOnly(req: DispatchRequest): string {
-    const r = this.storage.store.transaction(() => {
+    return this.storage.store.transaction(() => {
       const invId = newId("inv");
       const desc = this.adapter.describe?.(invId, req.payload) ?? defaultDescriptor(invId);
-      const inv = this.invocations.prepare({
+      const inv = this.resolution.prepareAndReserve({
         id: invId,
         campaign_id: req.lease.campaign_id,
         run_id: req.lease.run_id,
@@ -228,11 +337,9 @@ export class DispatchGate {
         reserved_calls: 1,
         execution_handle: desc.handle,
       });
-      this.budget.reserve(req.lease.campaign_id, inv.id, 1, 0, 0);
-      this.invocations.mark(inv.id, "dispatching");
+      if (!this.resolution.beginDispatch(inv.id)) throw new DomainError("dispatch_race", "invocation could not enter dispatching", "protocol_error");
       return inv.id;
     });
-    return r;
   }
 
   /**
@@ -243,6 +350,9 @@ export class DispatchGate {
    *    "no receipt" is not proof of "never sent". Ever.
    *  - completed/failed/not_started reconcile exactly once per invocation key.
    *  - Nothing here re-sends; replay decisions belong to a new decide cycle.
+   *
+   * Evidence queries (provider/Docker/disk) happen outside every transaction;
+   * the decision itself is one resolution commit.
    */
   async recover(
     campaignId: string,
@@ -259,7 +369,7 @@ export class DispatchGate {
     for (const row of rows) {
       const id = String(row.id);
       const state = String(row.state) as InvocationState;
-      const reserved = Number(row.reserved_calls ?? 0);
+      const reserved = reservedOf(row);
       const runId = row.run_id ? String(row.run_id) : "";
       if (String(row.kind) === "model") {
         // Model invocations belong to the worker's stream lifecycle, not the
@@ -271,14 +381,21 @@ export class DispatchGate {
               | undefined)
           : undefined;
         if (!run || (String(run.state) !== "claimed" && String(run.state) !== "running")) {
-          const tokens = Number(row.reserved_tokens ?? 0);
-          const cost = Number(row.reserved_cost ?? 0);
-          this.storage.store.transaction(() => {
-            if (!this.invocations.markCas(id, ["prepared", "dispatching", "running", "uncertain"], "failed_known", { error: "run_settled" })) return;
-            // An orphaned model call whose run settled without settling the
-            // stream: assume it was charged, reconcile the reserve honestly.
-            this.budget.markLiability(campaignId, id, reserved, tokens, cost);
-            this.budget.reconcileLiability(campaignId, `rec:${id}`, reserved, reserved, tokens, tokens, cost, cost);
+          // An orphaned model call whose run settled without settling the
+          // stream: assume it was charged, reconcile the reserve honestly.
+          this.resolution.commit({
+            invocationId: id,
+            campaignId,
+            fromStates: ["prepared", "dispatching", "running", "uncertain"],
+            toState: "failed_known",
+            error: "run_settled",
+            budget: {
+              action: "auto",
+              reserved: asUsage(reserved),
+              actual: asUsage(reserved),
+              source: "recover.model_orphan",
+            },
+            lateBody: { source: "recover.model_orphan", outcome: "run_settled" },
           });
         }
         continue;
@@ -293,17 +410,24 @@ export class DispatchGate {
       if (state === "prepared") {
         if (runLive) continue; // the owner may still send; never race it
         // The send right is revoked with the run: provably never sent.
-        const won = this.storage.store.transaction(() => {
-          if (!this.invocations.markCas(id, ["prepared"], "failed_known", { error: "not_dispatched" })) return false;
-          this.budget.releasePrepared(campaignId, id, reserved, Number(row.reserved_tokens ?? 0), Number(row.reserved_cost ?? 0));
-          return true;
+        const committed = this.resolution.commit({
+          invocationId: id,
+          campaignId,
+          fromStates: ["prepared"],
+          toState: "failed_known",
+          error: "not_dispatched",
+          budget: {
+            action: "release",
+            reserved: asUsage(reserved),
+            actual: asUsage(noCharge()),
+            source: "recover.prepared_revoked",
+          },
+          lateBody: { source: "recover.prepared_revoked", outcome: "not_dispatched" },
         });
-        if (won) prepared_released += 1;
+        if (committed.committed) prepared_released += 1;
         continue;
       }
       if (state !== "dispatching" && state !== "running" && state !== "uncertain") continue;
-      const tokens = Number(row.reserved_tokens ?? 0);
-      const cost = Number(row.reserved_cost ?? 0);
       const handle = row.execution_handle
         ? String(row.execution_handle)
         : row.external_id
@@ -311,84 +435,125 @@ export class DispatchGate {
           : null;
       if (!handle) {
         // No handle and no receipt: unknowable. Keep the locks and the slot.
-        const won = this.storage.store.transaction(() => {
-          if (!this.invocations.markCas(id, ["dispatching", "running", "uncertain"], "uncertain", { error: "unqueryable" })) return false;
-          this.budget.markLiability(campaignId, id, reserved, tokens, cost);
-          return true;
+        const committed = this.resolution.commit({
+          invocationId: id,
+          campaignId,
+          fromStates: ["dispatching", "running", "uncertain"],
+          toState: "uncertain",
+          error: "unqueryable",
+          budget: { action: "liability", reserved: asUsage(reserved), source: "recover.unqueryable" },
+          events: [this.recoveryEvent(id, runId, null, "unqueryable")],
+          lateBody: { source: "recover.unqueryable", outcome: "unqueryable" },
         });
-        if (won) {
-          this.appendRecoveryEvent(campaignId, id, runId, null, "unqueryable");
-          marked_uncertain += 1;
-        }
+        if (committed.committed) marked_uncertain += 1;
         continue;
       }
       const ev = await this.queryEvidence(handle);
       if (ev.status === "running") {
-        this.storage.store.transaction(() => {
-          this.budget.markLiability(campaignId, id, reserved, tokens, cost);
-          this.storage.updateOperationState(handle, "running", new Date(Date.now() + 2_000).toISOString());
+        const committed = this.resolution.commit({
+          invocationId: id,
+          campaignId,
+          fromStates: ["dispatching", "running", "uncertain"],
+          toState: state,
+          // The evidence query awaited outside the transaction; beginSend may
+          // have advanced dispatching -> running meanwhile. Keep the live state.
+          preserveState: true,
+          preserveError: true,
+          budget: { action: "liability", reserved: asUsage(reserved), source: "recover.still_running" },
+          operation: { executionId: handle, state: "running", nextPollAt: new Date(Date.now() + 2_000).toISOString() },
+          lateBody: { source: "recover.still_running", outcome: "running", evidence: ev },
         });
-        still_running += 1;
+        if (committed.committed) still_running += 1;
       } else if (ev.status === "completed") {
-        const won = this.storage.store.transaction(() => {
-          if (!this.invocations.markCas(id, ["dispatching", "running", "uncertain"], "reconciled")) return false;
-          this.budget.markLiability(campaignId, id, reserved, tokens, cost);
-          this.budget.reconcileLiability(campaignId, `rec:${id}`, reserved, reserved, tokens, tokens, cost, cost);
-          this.storage.releaseResourceLocksForInvocation(campaignId, id);
-          this.storage.updateOperationState(handle, "completed");
-          return true;
+        const committed = this.resolution.commit({
+          invocationId: id,
+          campaignId,
+          fromStates: ["dispatching", "running", "uncertain"],
+          toState: "reconciled",
+          budget: {
+            action: "auto",
+            reserved: asUsage(reserved),
+            actual: asUsage(reserved),
+            source: "recover.completed",
+          },
+          releaseLocks: true,
+          operation: { executionId: handle, state: "completed" },
+          events: [this.recoveryEvent(id, runId, ev.evidenceRef, "completed")],
+          lateBody: { source: "recover.completed", outcome: "completed", evidence: ev },
         });
-        if (won) {
-          this.appendRecoveryEvent(campaignId, id, runId, ev.evidenceRef, "completed");
-          reconciled += 1;
-        }
+        if (committed.committed) reconciled += 1;
       } else if (ev.status === "failed") {
         // Execution failed; its earlier effects may exist (ev.effect). The
-        // reserved budget converts to liability reconciled at zero proven
-        // spend — never silently zero-cost.
-        const won = this.storage.store.transaction(() => {
-          if (!this.invocations.markCas(id, ["dispatching", "running", "uncertain"], "failed_known", { error: `evidence:${ev.evidenceRef} effect:${ev.effect}` })) return false;
-          this.budget.markLiability(campaignId, id, reserved, tokens, cost);
-          this.budget.reconcileLiability(campaignId, `rec:${id}`, 0, reserved, 0, tokens, 0, cost);
-          this.storage.releaseResourceLocksForInvocation(campaignId, id);
-          this.storage.updateOperationState(handle, "failed");
-          return true;
+        // reserved budget converts to a final at zero proven spend — never
+        // silently zero-cost through an unknown bucket.
+        const committed = this.resolution.commit({
+          invocationId: id,
+          campaignId,
+          fromStates: ["dispatching", "running", "uncertain"],
+          toState: "failed_known",
+          error: `evidence:${ev.evidenceRef} effect:${ev.effect}`,
+          budget: {
+            action: "auto",
+            reserved: asUsage(reserved),
+            actual: asUsage(noCharge()),
+            source: "recover.failed",
+          },
+          releaseLocks: true,
+          operation: { executionId: handle, state: "failed" },
+          events: [this.recoveryEvent(id, runId, ev.evidenceRef, `failed:${ev.effect}`)],
+          lateBody: { source: "recover.failed", outcome: `failed:${ev.effect}`, evidence: ev },
         });
-        if (won) {
-          this.appendRecoveryEvent(campaignId, id, runId, ev.evidenceRef, `failed:${ev.effect}`);
-          reconciled += 1;
-        }
+        if (committed.committed) reconciled += 1;
       } else if (ev.status === "not_started" && !runLive) {
         // Positive not-started proof AND the send right revoked with the run.
-        const won = this.storage.store.transaction(() => {
-          if (!this.invocations.markCas(id, ["dispatching", "running", "uncertain"], "failed_known", { error: "not_dispatched" })) return false;
-          this.budget.markLiability(campaignId, id, reserved, tokens, cost);
-          this.budget.reconcileLiability(campaignId, `rec:${id}`, 0, reserved, 0, tokens, 0, cost);
-          this.storage.releaseResourceLocksForInvocation(campaignId, id);
-          this.storage.updateOperationState(handle, "failed");
-          return true;
+        const committed = this.resolution.commit({
+          invocationId: id,
+          campaignId,
+          fromStates: ["dispatching", "running", "uncertain"],
+          toState: "failed_known",
+          error: "not_dispatched",
+          budget: {
+            action: "auto",
+            reserved: asUsage(reserved),
+            actual: asUsage(noCharge()),
+            source: "recover.not_started",
+          },
+          releaseLocks: true,
+          operation: { executionId: handle, state: "failed" },
+          events: [this.recoveryEvent(id, runId, ev.evidenceRef, "not_started")],
+          lateBody: { source: "recover.not_started", outcome: "not_started", evidence: ev },
         });
-        if (won) {
-          this.appendRecoveryEvent(campaignId, id, runId, ev.evidenceRef, "not_started");
-          reconciled += 1;
-        }
+        if (committed.committed) reconciled += 1;
       } else {
         // unknown (or a not_started we cannot act on): keep everything. The CAS
         // means a stale query can never roll back a terminal state a peer or a
         // late callback already reached (P1-04).
-        const won = this.storage.store.transaction(() => {
-          if (!this.invocations.markCas(id, ["dispatching", "running", "uncertain"], "uncertain", { error: ev.status === "unknown" ? ev.reason : "not_started_unrevoked" })) return false;
-          this.budget.markLiability(campaignId, id, reserved, tokens, cost);
-          this.storage.updateOperationState(handle, "unknown");
-          return true;
+        const outcome = ev.status === "unknown" ? ev.reason : "not_started_unrevoked";
+        const committed = this.resolution.commit({
+          invocationId: id,
+          campaignId,
+          fromStates: ["dispatching", "running", "uncertain"],
+          toState: "uncertain",
+          error: outcome,
+          budget: { action: "liability", reserved: asUsage(reserved), source: "recover.uncertain" },
+          operation: { executionId: handle, state: "unknown" },
+          events: [this.recoveryEvent(id, runId, null, outcome)],
+          lateBody: { source: "recover.uncertain", outcome, evidence: ev },
         });
-        if (won) {
-          this.appendRecoveryEvent(campaignId, id, runId, null, ev.status === "unknown" ? ev.reason : "not_started_unrevoked");
-          marked_uncertain += 1;
-        }
+        if (committed.committed) marked_uncertain += 1;
       }
     }
     return { prepared_released, marked_uncertain, reconciled, still_running };
+  }
+
+  private recoveryEvent(invocationId: string, runId: string, evidenceRef: string | null, outcome: string): ResolutionEvent {
+    return {
+      type: "invocation.uncertain",
+      payload: { invocation_id: invocationId, run_id: runId, handle: evidenceRef, outcome },
+      actor: { kind: "controller", id: "recover" },
+      entityId: invocationId,
+      dedupe: { outcome, evidenceRef },
+    };
   }
 
   private runCurrentlyLive(runId: string): boolean {
@@ -414,30 +579,6 @@ export class DispatchGate {
     return { status: "unknown", reason: "legacy_query_unknown" };
   }
 
-  private appendRecoveryEvent(campaignId: string, invocationId: string, runId: string, evidenceRef: string | null, outcome: string): void {
-    // Dedup: the same uncertainty outcome is recorded once per invocation.
-    const last = this.storage.store.db
-      .prepare(
-        "SELECT payload_json FROM events WHERE campaign_id = ? AND entity_id = ? AND type = 'invocation.uncertain' ORDER BY seq DESC LIMIT 1",
-      )
-      .get(campaignId, invocationId) as { payload_json: string } | undefined;
-    if (last) {
-      try {
-        const prev = JSON.parse(last.payload_json) as { outcome?: string };
-        if (prev.outcome === outcome && (outcome === "unqueryable" || evidenceRef === null)) return;
-      } catch {
-        // fall through and record
-      }
-    }
-    this.storage.appendEvent(
-      campaignId,
-      "invocation.uncertain",
-      { invocation_id: invocationId, run_id: runId, handle: evidenceRef, outcome },
-      { kind: "controller", id: "recover" },
-      invocationId,
-    );
-  }
-
   /**
    * Trusted manual adjudication for an unresolvable unknown (H04 §6.8).
    * Records the actor, basis and original state; only "acknowledged_unknown"
@@ -450,56 +591,236 @@ export class DispatchGate {
     verdict: "confirmed_not_sent" | "confirmed_completed" | "acknowledged_unknown",
     note: string,
     actor: { kind: "user" | "controller"; id: string } = { kind: "user", id: "manual" },
-  ): { state: string } {
-    return this.storage.store.transaction(() => {
-      const inv = this.invocations.get(invocationId);
-      if (String(inv.campaign_id) !== campaignId) {
-        throw new DomainError("cross_campaign_ref", "invocation belongs to another campaign", "denied");
-      }
-      const state = String(inv.state);
-      if (state !== "uncertain" && state !== "dispatching" && state !== "running" && state !== "prepared") {
-        return { state }; // already terminal; adjudication is a no-op
-      }
-      const reservedCalls = Number(inv.reserved_calls ?? 0);
-      const tokens = Number(inv.reserved_tokens ?? 0);
-      const cost = Number(inv.reserved_cost ?? 0);
-      if (verdict === "confirmed_not_sent") {
-        this.invocations.mark(invocationId, "failed_known", { error: `adjudicated:not_sent ${note}`.slice(0, 400) });
-        this.budget.markLiability(campaignId, invocationId, reservedCalls, tokens, cost);
-        this.budget.reconcileLiability(campaignId, `rec:${invocationId}`, 0, reservedCalls, 0, tokens, 0, cost);
-        this.storage.releaseResourceLocksForInvocation(campaignId, invocationId);
-      } else if (verdict === "confirmed_completed") {
-        this.invocations.mark(invocationId, "reconciled", { error: `adjudicated:completed ${note}`.slice(0, 400) });
-        this.budget.markLiability(campaignId, invocationId, reservedCalls, tokens, cost);
-        this.budget.reconcileLiability(campaignId, `rec:${invocationId}`, reservedCalls, reservedCalls, tokens, tokens, cost, cost);
-        this.storage.releaseResourceLocksForInvocation(campaignId, invocationId);
-      } else {
-        // acknowledged_unknown stays uncertain: never rewritten as not-sent,
-        // never evidence of success; the note is the audit trail.
-        this.invocations.mark(invocationId, "uncertain", { error: `acknowledged_unknown ${note}`.slice(0, 400) });
-      }
-      this.storage.appendEvent(
-        campaignId,
-        "invocation.reconciled",
-        { invocation_id: invocationId, verdict, note: note.slice(0, 400), previous_state: state },
-        actor,
-        invocationId,
-      );
-      return { state: String(this.invocations.get(invocationId).state) };
+    budget?: AdjudicationBudget,
+  ): AdjudicationResult {
+    const inv = this.invocations.get(invocationId);
+    if (String(inv.campaign_id) !== campaignId) {
+      throw new DomainError("cross_campaign_ref", "invocation belongs to another campaign", "denied");
+    }
+    const facts = this.resolution.inspect(invocationId);
+    const state = String(inv.state);
+    const terminal = state === "completed" || state === "failed_known" || state === "reconciled";
+    const basis = String(budget?.basis ?? note ?? "").trim();
+    const reserved = reservedOf(inv);
+    const auditEvent = (previous: string): ResolutionEvent => ({
+      type: "invocation.reconciled",
+      payload: {
+        invocation_id: invocationId,
+        verdict,
+        note: note.slice(0, 400),
+        basis: basis.slice(0, 400),
+        previous_state: previous,
+        previous_phase: facts.phase,
+      },
+      actor,
+      entityId: invocationId,
     });
+    const useVerdict = (): BudgetAdjudication["verdict"] =>
+      verdict === "confirmed_completed" ? "completed" : verdict === "confirmed_not_sent" ? "not_sent" : "usage";
+    const defaultActual = (): BudgetUsage =>
+      verdict === "confirmed_completed"
+        ? asUsage(reserved)
+        : verdict === "confirmed_not_sent"
+          ? asUsage(noCharge())
+          : asUsage(reserved);
+    const adjudication = (actual: BudgetUsage): BudgetAdjudication => ({
+      verdict: useVerdict(),
+      actual,
+      basis,
+      actor,
+    });
+
+    if (terminal) {
+      // A terminal row can still carry money: reserved after a crash between
+      // run settlement and delivery, or a liability from an unknown outcome.
+      // legacy_review is included: only this audited path may resolve it.
+      if (facts.phase === "legacy_review" || facts.phase === "reserved" || facts.phase === "liability") {
+        if (!budget) {
+          throw new DomainError(
+            "budget_adjudication_required",
+            `invocation is terminal but its budget phase is ${facts.phase}; provide actual and basis`,
+            "invalid_input",
+            { invocation_id: invocationId, phase: facts.phase },
+          );
+        }
+        if (!basis) {
+          throw new DomainError("adjudication_basis_required", "budget adjudication requires an evidence basis", "invalid_input");
+        }
+        if (!budget.actual) {
+          throw new DomainError(
+            "adjudication_actual_required",
+            "a terminal or legacy_review budget adjudication requires explicit actual amounts",
+            "invalid_input",
+            { invocation_id: invocationId, phase: facts.phase },
+          );
+        }
+        const actual = budget.actual;
+        const committed = this.resolution.commit({
+          invocationId,
+          campaignId,
+          fromStates: [state as InvocationState],
+          toState: state as InvocationState,
+          preserveState: true,
+          preserveError: true,
+          actualTokens: typeof actual.tokens === "number" ? actual.tokens : undefined,
+          actualCost: typeof actual.cost === "number" ? actual.cost : undefined,
+          adjudication: adjudication(actual),
+          releaseLocks: verdict !== "acknowledged_unknown",
+          events: [auditEvent(state)],
+        });
+        return {
+          state: committed.committed ? committed.state : state,
+          budget_phase: committed.budget_phase,
+          budget_action: committed.committed ? "adjudicated" : committed.reason,
+        };
+      }
+      // Terminal and already settled/reconciled (or a legacy terminal row with
+      // no ledger history): nothing to settle. Idempotent no-op.
+      return { state, budget_phase: facts.phase };
+    }
+
+    if (facts.phase === "legacy_review") {
+      if (!budget) {
+        throw new DomainError(
+          "budget_adjudication_required",
+          "legacy_review requires an audited budget adjudication (actual + basis)",
+          "invalid_input",
+          { invocation_id: invocationId },
+        );
+      }
+      if (!basis) {
+        throw new DomainError("adjudication_basis_required", "budget adjudication requires an evidence basis", "invalid_input");
+      }
+      if (!budget.actual) {
+        throw new DomainError(
+          "adjudication_actual_required",
+          "legacy_review requires explicit actual amounts",
+          "invalid_input",
+          { invocation_id: invocationId },
+        );
+      }
+      const target: InvocationState =
+        verdict === "confirmed_completed" ? "reconciled" : verdict === "confirmed_not_sent" ? "failed_known" : "uncertain";
+      const actual = budget.actual;
+      const committed = this.resolution.commit({
+        invocationId,
+        campaignId,
+        fromStates: ["prepared", "dispatching", "running", "uncertain"],
+        toState: target,
+        actualTokens: typeof actual.tokens === "number" ? actual.tokens : undefined,
+        actualCost: typeof actual.cost === "number" ? actual.cost : undefined,
+        adjudication: adjudication(actual),
+        releaseLocks: verdict !== "acknowledged_unknown",
+        events: [auditEvent(state)],
+      });
+      return {
+        state: committed.committed ? committed.state : String(this.invocations.get(invocationId).state),
+        budget_phase: committed.budget_phase,
+        budget_action: committed.committed ? "adjudicated" : committed.reason,
+      };
+    }
+
+    if (facts.closed) {
+      // P1-1: the ledger is closed, but the invocation may still need its
+      // terminal verdict written. Move the state with budget=keep; if the
+      // operator supplied actual usage, record it as an audit event only.
+      if (budget && !budget.actual) {
+        throw new DomainError(
+          "adjudication_actual_required",
+          "budget adjudication requires explicit calls/tokens/cost actuals",
+          "invalid_input",
+          { invocation_id: invocationId },
+        );
+      }
+      const target: InvocationState =
+        verdict === "confirmed_completed" ? "reconciled" : verdict === "confirmed_not_sent" ? "failed_known" : "uncertain";
+      const committed = this.resolution.commit({
+        invocationId,
+        campaignId,
+        fromStates: ["prepared", "dispatching", "running", "uncertain"],
+        toState: target,
+        ...(budget
+          ? { adjudication: adjudication(budget.actual ?? defaultActual()) }
+          : { budget: { action: "keep" as const } }),
+        error:
+          verdict === "acknowledged_unknown"
+            ? `acknowledged_unknown ${note}`.slice(0, 400)
+            : `adjudicated:${verdict === "confirmed_completed" ? "completed" : "not_sent"} ${note}`.slice(0, 400),
+        releaseLocks: verdict !== "acknowledged_unknown",
+        events: [auditEvent(state)],
+      });
+      return {
+        state: committed.committed ? committed.state : String(this.invocations.get(invocationId).state),
+        budget_phase: committed.budget_phase,
+        budget_action: committed.committed ? "state_only" : committed.reason,
+      };
+    }
+
+    if (verdict === "acknowledged_unknown") {
+      // Keep the uncertainty and (unless the operator explicitly supplied
+      // actual usage) the liability in place.
+      const committed = this.resolution.commit({
+        invocationId,
+        campaignId,
+        fromStates: ["prepared", "dispatching", "running", "uncertain"],
+        toState: "uncertain",
+        error: `acknowledged_unknown ${note}`.slice(0, 400),
+        // A basis-only acknowledgement is not a budget adjudication: keep the
+        // liability untouched. Only an explicit actual settles it.
+        ...(budget && budget.actual
+          ? { adjudication: adjudication(budget.actual) }
+          : { budget: { action: "keep" as const } }),
+        releaseLocks: false,
+        events: [auditEvent(state)],
+      });
+      return {
+        state: committed.committed ? committed.state : String(this.invocations.get(invocationId).state),
+        budget_phase: committed.budget_phase,
+        budget_action: committed.committed ? (budget && budget.actual ? "adjudicated" : "kept") : committed.reason,
+      };
+    }
+
+    // Open (reserved/liability) or no-reserve (none) phase: settle with the
+    // explicit actual, or the verdict's documented default. A zero release
+    // still requires the evidence basis above.
+    if (!basis) {
+      throw new DomainError("adjudication_basis_required", "budget adjudication requires an evidence basis", "invalid_input");
+    }
+    if (budget && !budget.actual) {
+      throw new DomainError(
+        "adjudication_actual_required",
+        "budget adjudication requires explicit calls/tokens/cost actuals",
+        "invalid_input",
+        { invocation_id: invocationId },
+      );
+    }
+    const target: InvocationState = verdict === "confirmed_completed" ? "reconciled" : "failed_known";
+    const actual = budget?.actual ?? defaultActual();
+    const committed = this.resolution.commit({
+      invocationId,
+      campaignId,
+      fromStates: ["prepared", "dispatching", "running", "uncertain"],
+      toState: target,
+      error: `adjudicated:${verdict === "confirmed_completed" ? "completed" : "not_sent"} ${note}`.slice(0, 400),
+      actualTokens: typeof actual.tokens === "number" ? actual.tokens : undefined,
+      actualCost: typeof actual.cost === "number" ? actual.cost : undefined,
+      adjudication: adjudication(actual),
+      releaseLocks: true,
+      events: [auditEvent(state)],
+    });
+    return {
+      state: committed.committed ? committed.state : String(this.invocations.get(invocationId).state),
+      budget_phase: committed.budget_phase,
+      budget_action: committed.committed ? "adjudicated" : committed.reason,
+    };
   }
 
   /**
-   * Annotation-only archive for a callback that lost the CAS. It must not
-   * change state or budget_phase, and deliberately does not bump revision:
-   * the terminal writer's CAS token stays valid evidence of the row it saw,
-   * and a late answer can never invalidate an earlier revision guard.
+   * Annotation-only archive for a callback that lost the CAS. The resolution
+   * authority owns the single implementation: no state, phase, revision or
+   * budget change; the terminal writer's CAS token stays valid evidence.
    */
   archiveLateResult(campaignId: string, invocationId: string, body: unknown): void {
-    const inv = this.invocations.get(invocationId);
-    if (String(inv.campaign_id) !== campaignId) throw new DomainError("cross_campaign_ref", "late result campaign mismatch", "denied");
-    this.storage.store.db
-      .prepare("UPDATE invocations SET error_json = ?, updated_at = datetime('now') WHERE id = ?")
-      .run(JSON.stringify({ late_archive: body, observed_at: new Date().toISOString() }), invocationId);
+    this.resolution.archiveLateResult(campaignId, invocationId, body);
   }
 }

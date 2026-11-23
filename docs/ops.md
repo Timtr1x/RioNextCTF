@@ -112,6 +112,33 @@ OpenCode Go（`opencode.ai`）请求会自动带 `x-opencode-session`（战役�
 
 `provider ui` 旧命令不受影响，仍是那个只管 catalog 的本地页。
 
+## 未闭合预算、legacy_review 与 blocked 战役
+
+自动收口遇到永久 blocker（`legacy_review`、`unclosed_budget`、未解决的 `uncertain` invocation）时不再每轮 `closing -> active` 空转，而是把战役 park 成 `blocked`，写 blocked 报告，并保持 `admission_open=0`。被 park 的战役不会继续接新工作；先做受审计裁决，再 `resume`。
+
+```
+.\rionext.cmd status <id>
+.\rionext.cmd invocations <id>
+.\rionext.cmd reconcile <id> --invocation <inv_id>
+.\rionext.cmd reconcile <id> --invocation <inv_id> --verdict confirmed_completed \
+    --actual-calls 1 --actual-tokens 37 --actual-cost-micro 0 \
+    --basis "provider response id + transcript line 18"
+.\rionext.cmd reconcile <id> --invocation <inv_id> --verdict confirmed_not_sent \
+    --actual-calls 1 --actual-tokens 0 --actual-cost-micro 0 \
+    --basis "container registry has no execution record; run fenced"
+.\rionext.cmd resume <id>
+.\rionext.cmd start <id>
+```
+
+规则：
+
+- `--basis` 必填，是这次预算裁决的证据；空 basis 会被拒绝。
+- `--verdict` 用于处置 invocation。`confirmed_completed` 按 actual 结算并走向 `reconciled`；`confirmed_not_sent` 释放未消费责任；`acknowledged_unknown` 只记录预算裁决，invocation 仍保持 `uncertain`，因此仍会阻止普通收口。
+- 终态但预算仍开着（例如 `completed + reserved`、`failed_known + liability`）或 `legacy_review` 必须给显式 actual。`confirmed_completed` / `confirmed_not_sent` 的预算裁决也必须给全 `--actual-calls`、`--actual-tokens`、`--actual-cost-micro` 三个；缺失不会被当成 0，而是直接报 `adjudication_actual_invalid`。`acknowledged_unknown` 可以只给 verdict/basis，预算保持原状。
+- `legacy_review` 只接受这条受审计路径。行里还有未消费的 reserve/liability 桶时会按 actual 结算该桶；如果 reserve 和 liability 同时有余额、或桶余额不足，会保持 `legacy_review` 并返回明确错误，不会 recorded-only 放行。
+- 历史冲突已含终态 entry 且对应桶已耗尽时，裁决只记录 actor/basis/actual 和冲突快照（`account_effect=recorded_only`），不二次动账；原 `settle:`/`reconcile:` entry 保留。
+- Web 同一接口：`POST /api/campaigns/:id/reconcile` 接收 `verdict`、`note`、`basis`、`actual_calls`、`actual_tokens`、`actual_cost_micro`。只有裁决真正提交成功时响应 `adjudicated:true`；被拒绝或保持 legacy 时返回具体 `budget_action` 错误。
+
 ## 人审 flag
 
 `goal_seeking` 且 `success_predicate_ref` 不是合成 `sample_recovered` 时，模型交 `flag_recovered` 会停在 `awaiting_verify`，不会自己标完成。

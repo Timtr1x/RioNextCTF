@@ -387,20 +387,49 @@ export function registerCampaignRoutes(add: Add, engineHost: EngineHost): void {
 
   add("POST", "/api/campaigns/:id/reconcile", async (ctx) => {
     const id = idOf(ctx);
-    const body = await ctx.json<{ invocation_id?: string; verdict?: string; note?: string }>();
+    const body = await ctx.json<{
+      invocation_id?: string;
+      verdict?: string;
+      note?: string;
+      basis?: string;
+      actual_calls?: number;
+      actual_tokens?: number;
+      actual_cost_micro?: number;
+    }>();
     if (body.verdict) {
       // Trusted manual adjudication for an invocation recovery cannot resolve.
       if (!body.invocation_id) throw invalidInput("missing_invocation", "verdict requires invocation_id");
       if (!["confirmed_not_sent", "confirmed_completed", "acknowledged_unknown"].includes(body.verdict)) {
         throw invalidInput("bad_verdict", "verdict must be confirmed_not_sent | confirmed_completed | acknowledged_unknown");
       }
+      const hasActual =
+        typeof body.actual_calls === "number" ||
+        typeof body.actual_tokens === "number" ||
+        typeof body.actual_cost_micro === "number";
+      // Never synthesize an all-undefined actual from a basis-only request:
+      // amountsFrom would read missing fields as zero and silently release.
+      const budgetArg = hasActual
+        ? {
+            actual: {
+              calls: body.actual_calls,
+              tokens: body.actual_tokens,
+              cost: body.actual_cost_micro,
+            },
+            basis: body.basis,
+          }
+        : body.basis
+          ? { basis: body.basis }
+          : undefined;
       const result = engineHost.control.adjudicate(
         id,
         body.invocation_id,
         body.verdict as "confirmed_not_sent" | "confirmed_completed" | "acknowledged_unknown",
         body.note ?? "",
+        budgetArg,
       );
-      return { id, invocation_id: body.invocation_id, adjudicated: true, ...result };
+      const adjudicated =
+        result.budget_action === "adjudicated" || result.budget_action === "state_only" || result.budget_action === "kept";
+      return { id, invocation_id: body.invocation_id, adjudicated, ...result };
     }
     const result = await engineHost.control.reconcile(id, body.invocation_id);
     return { id, ...result };

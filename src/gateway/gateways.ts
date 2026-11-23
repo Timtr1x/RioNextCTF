@@ -11,6 +11,7 @@ import { leaseWatchSignal, runWithLeaseWatch } from "./deadline.ts";
 import type { Permit, Semaphore } from "./semaphore.ts";
 import type { DispatchGate } from "./dispatch.ts";
 import { InvocationBook, type InvocationRecord } from "./invocation.ts";
+import { InvocationResolution } from "./invocation-resolution.ts";
 import { assertSafeToolPath, isPolicyInjectionText } from "./sandbox.ts";
 import { join } from "node:path";
 
@@ -104,6 +105,7 @@ export class ModelGateway {
   phase: "primary" | "finalizing" = "primary";
   lastCall: ModelCallRecord | null = null;
   private readonly finalizeMaxTokens: number;
+  private readonly resolution: InvocationResolution;
 
   constructor(
     private readonly storage: StorageService,
@@ -118,6 +120,7 @@ export class ModelGateway {
   ) {
     this.finalizeMaxTokens = Math.max(1, extra.finalizeMaxTokens ?? 12800);
     this.sem = extra.semaphore ?? null;
+    this.resolution = new InvocationResolution(storage);
   }
 
   private readonly sem: Semaphore | null;
@@ -210,14 +213,24 @@ export class ModelGateway {
       settle.neverSent(deny);
       return errorStream(callModel, deny);
     }
-    this.invocations.mark(inv.id, "dispatching");
-    this.invocations.mark(inv.id, "running");
+    // Pre-send CAS: recovery may have released this prepared reservation (the
+    // run's send right was revoked) or converted it to a liability. Either
+    // way the CAS fails and no provider request is made — a settled budget is
+    // never revived by a slow sender.
+    const began = this.resolution.beginSend(inv.id);
+    if (!began.committed) {
+      permit?.release();
+      this.lastError = "invocation_settled";
+      return errorStream(callModel, "invocation_settled");
+    }
     this.modelSends += 1;
     let raw: AssistantMessageEventStream;
     try {
       raw = await this.inner(callModel, context, callOpts as never);
     } catch (err) {
-      // The provider never produced a stream: nothing was sent.
+      // This is an explicit provider-construction failure: the caller reports
+      // it as never-sent. The unified commit itself never infers "not sent"
+      // merely from the absence of a Stream object.
       permit?.release();
       settle.neverSent(String(err instanceof Error ? err.message : err));
       return errorStream(callModel, err instanceof Error ? err.message : String(err));
@@ -228,8 +241,12 @@ export class ModelGateway {
     const terminal = orig();
     void terminal.then(
       (msg) => {
+        // The observer's own DB failure must never become an unhandled
+        // rejection; the stream result still reaches its consumer.
         try {
           settle.ok(msg);
+        } catch (err) {
+          this.lastError = `settle_ok_failed:${err instanceof Error ? err.message : String(err)}`;
         } finally {
           permit?.release();
         }
@@ -237,6 +254,8 @@ export class ModelGateway {
       (err) => {
         try {
           settle.err(err);
+        } catch (settleErr) {
+          this.lastError = `settle_err_failed:${settleErr instanceof Error ? settleErr.message : String(settleErr)}`;
         } finally {
           permit?.release();
         }
@@ -285,7 +304,9 @@ export class ModelGateway {
       this.lastError = "budget_exhausted";
       return errorStream(model, "budget_exhausted");
     }
-    const inv = this.invocations.prepare({
+    // Prepare + reserve are one transaction: a budget refusal leaves neither
+    // a prepared row nor a half-written ledger entry behind.
+    const inv = this.resolution.prepareAndReserve({
       campaign_id: this.lease.campaign_id,
       run_id: this.lease.run_id,
       kind: "model",
@@ -298,10 +319,9 @@ export class ModelGateway {
       reserved_calls: 1,
       reserved_tokens: reserveTokens,
     });
-    this.budget.reserve(this.lease.campaign_id, inv.id, 1, reserveTokens, 0);
     // One settle for every terminal path — success, provider error, queue
     // denial, or a thrown send. Repeat settlement is a no-op (S13).
-    const settle = new SettleOnce(this.invocations, this.budget, this.lease.campaign_id, inv);
+    const settle = new SettleOnce(this.resolution, this.lease.campaign_id, inv);
     const callModel = { ...model, maxTokens: reserveTokens };
     const callOpts = {
       ...options,
@@ -321,6 +341,7 @@ export class ToolGateway {
   envSends = 0;
   blockedAfterFinish = 0;
   closed = false;
+  private readonly resolution: InvocationResolution;
 
   constructor(
     private readonly storage: StorageService,
@@ -329,7 +350,9 @@ export class ToolGateway {
     private readonly lease: RunLease,
     private readonly dispatchGate?: DispatchGate,
     private readonly maxToolCalls = 24,
-  ) {}
+  ) {
+    this.resolution = new InvocationResolution(storage);
+  }
 
   closeAdmission(): void {
     this.closed = true;
@@ -441,9 +464,10 @@ export class ToolGateway {
     if (!this.budget.canAdmit(this.lease.campaign_id, 1, 0, 0)) {
       throw new DomainError("budget_exhausted", "tool call exceeds root cap", "budget");
     }
-    // prepare+reserve must land together or not at all
+    // prepare+reserve+dispatching are one transaction. The terminal commit
+    // then uses the same resolution authority as every external call.
     const inv = this.storage.store.transaction(() => {
-      const i = this.invocations.prepare({
+      const i = this.resolution.prepareAndReserve({
         campaign_id: this.lease.campaign_id,
         run_id: this.lease.run_id,
         kind: "tool",
@@ -453,14 +477,27 @@ export class ToolGateway {
         effect_class: req.effect,
         reserved_calls: 1,
       });
-      this.budget.reserve(this.lease.campaign_id, i.id, 1, 0, 0);
-      this.invocations.mark(i.id, "dispatching");
+      if (!this.resolution.beginDispatch(i.id)) {
+        throw new DomainError("dispatch_race", "invocation could not enter dispatching", "protocol_error");
+      }
       return i;
     });
-    this.invocations.mark(inv.id, "running");
+    const committed = this.resolution.commit({
+      invocationId: inv.id,
+      campaignId: this.lease.campaign_id,
+      fromStates: ["dispatching", "running", "prepared"],
+      toState: "completed",
+      budget: {
+        action: "auto",
+        reserved: { calls: 1, tokens: 0, cost: 0 },
+        actual: { calls: 1, tokens: 0, cost: 0 },
+        source: "tool.local.completed",
+      },
+    });
+    if (!committed.committed) {
+      return { invocation_id: inv.id, blocked: true, reason: committed.reason ?? "settle_conflict", allowed: false };
+    }
     this.toolSends += 1;
-    this.invocations.mark(inv.id, "completed");
-    this.budget.settle(this.lease.campaign_id, inv.id, 1, 0, 0, 1, 0, 0);
     ingestToolOutputAsData(this.storage, this.lease.campaign_id, this.lease.run_id, JSON.stringify(req.args ?? {}), this.authority());
     return { invocation_id: inv.id, blocked: false, allowed: true };
   }
@@ -491,64 +528,141 @@ interface SettleMessage {
   errorMessage?: string | null;
 }
 
+/** Provider usage must be a finite non-negative integer before it can settle. */
+function parseUsageTokens(value: unknown, fallback: number): { ok: true; tokens: number } | { ok: false; reason: string } {
+  if (value === undefined || value === null) return { ok: true, tokens: fallback };
+  if (typeof value !== "number" || !Number.isFinite(value) || !Number.isInteger(value) || value < 0) {
+    return { ok: false, reason: `total_tokens:${String(value)}` };
+  }
+  return { ok: true, tokens: value };
+}
+
 /**
  * Exactly-once settlement of a model invocation and its budget reservation.
- * ok(): the stream finished — actual tokens are settled (0 for error/aborted
- * stops, which prove nothing about delivery but do about our own stream).
- * neverSent(): no provider request left this process — release the reservation.
- * err(): transport-level failure — settle to zero actuals, keep the reason.
+ * Every path goes through InvocationResolution.commit:
+ * ok():        trusted stream termination; usage wins, the existing reserve is
+ *              the fallback when the provider reported none.
+ * neverSent(): no provider request left this process; the reservation is
+ *              released but the historical actualCalls=reserved-calls shape is
+ *              kept (a denied/queued call still consumed its admitted slot).
+ * err():       transport failure AFTER the stream existed — the request may
+ *              have been processed, so the reserve becomes a conservative
+ *              liability finalized at the estimate. Unknown usage is never
+ *              written into actual_tokens/actual_cost.
  */
 class SettleOnce {
   private done = false;
 
   constructor(
-    private readonly invocations: InvocationBook,
-    private readonly budget: BudgetLedger,
+    private readonly resolution: InvocationResolution,
     private readonly campaignId: string,
     private readonly inv: InvocationRecord,
   ) {}
 
+  private reserved(): { calls: number; tokens: number; cost: number } {
+    return { calls: this.inv.reserved_calls, tokens: this.inv.reserved_tokens, cost: this.inv.reserved_cost };
+  }
+
   ok(msg: SettleMessage): void {
     if (this.done) return;
+    // Validate before marking done: invalid provider usage must not be written
+    // as measured usage, and it must not strand a live row without an event.
+    const parsed = parseUsageTokens(msg.usage?.totalTokens, this.inv.reserved_tokens);
+    if (!parsed.ok) {
+      this.done = true;
+      const reserved = this.reserved();
+      const outcome = this.resolution.commit({
+        invocationId: this.inv.id,
+        campaignId: this.campaignId,
+        fromStates: ["prepared", "dispatching", "running", "uncertain"],
+        toState: "uncertain",
+        error: `invalid_usage:${parsed.reason}`,
+        budget: { action: "liability", reserved, source: "model.stream.invalid_usage" },
+        events: [
+          {
+            type: "invocation.usage_rejected",
+            payload: {
+              invocation_id: this.inv.id,
+              reason: parsed.reason,
+              usage: msg.usage ?? null,
+              stop_reason: msg.stopReason ?? null,
+            },
+            actor: { kind: "adapter", id: "gateway" },
+          },
+        ],
+      });
+      if (!outcome.committed) {
+        this.resolution.recordUsageRejected(this.campaignId, this.inv.id, {
+          reason: parsed.reason,
+          usage: msg.usage ?? null,
+          stop_reason: msg.stopReason ?? null,
+        });
+      }
+      return;
+    }
     this.done = true;
     const failed = msg.stopReason === "error" || msg.stopReason === "aborted";
-    const tokens = Number(msg.usage?.totalTokens ?? this.inv.reserved_tokens);
-    this.invocations.mark(this.inv.id, failed ? "failed_known" : "completed", {
-      actual_tokens: tokens,
+    const tokens = parsed.tokens;
+    const reserved = this.reserved();
+    this.resolution.commit({
+      invocationId: this.inv.id,
+      campaignId: this.campaignId,
+      fromStates: ["prepared", "dispatching", "running", "uncertain"],
+      toState: failed ? "failed_known" : "completed",
       error: msg.errorMessage ?? undefined,
       status: msg.stopReason,
+      actualTokens: tokens,
+      budget: {
+        action: "auto",
+        reserved,
+        actual: { calls: reserved.calls, tokens, cost: reserved.cost },
+        source: "model.stream.ok",
+      },
+      lateBody: { kind: "model_result", stop_reason: msg.stopReason ?? null, usage: msg.usage ?? null, note: "late model result" },
     });
-    this.budget.settle(this.campaignId, this.inv.id, 1, tokens, 0, this.inv.reserved_calls, this.inv.reserved_tokens, this.inv.reserved_cost);
   }
 
   neverSent(reason: string): void {
     if (this.done) return;
     this.done = true;
-    this.invocations.mark(this.inv.id, "failed_known", { error: `not_dispatched:${reason}` });
-    this.budget.settle(this.campaignId, this.inv.id, 1, 0, 0, this.inv.reserved_calls, this.inv.reserved_tokens, this.inv.reserved_cost);
+    const reserved = this.reserved();
+    this.resolution.commit({
+      invocationId: this.inv.id,
+      campaignId: this.campaignId,
+      fromStates: ["prepared", "dispatching", "running", "uncertain"],
+      toState: "failed_known",
+      error: `not_dispatched:${reason}`,
+      budget: {
+        action: "auto",
+        reserved,
+        actual: { calls: reserved.calls, tokens: 0, cost: 0 },
+        source: "model.stream.never_sent",
+      },
+      lateBody: { kind: "model_never_sent", reason },
+    });
   }
 
-  /**
-   * Transport-level failure AFTER the stream was created — the provider may
-   * have processed the request but never answered. That is not proof of zero
-   * tokens (P1-03): charge conservatively at the reserve, exactly like the
-   * orphaned-call recovery path.
-   */
   err(err: unknown): void {
     if (this.done) return;
     this.done = true;
-    this.invocations.mark(this.inv.id, "failed_known", { error: String(err) });
-    this.budget.markLiability(this.campaignId, this.inv.id, this.inv.reserved_calls, this.inv.reserved_tokens, this.inv.reserved_cost);
-    this.budget.reconcileLiability(
-      this.campaignId,
-      `rec:${this.inv.id}`,
-      this.inv.reserved_calls,
-      this.inv.reserved_calls,
-      this.inv.reserved_tokens,
-      this.inv.reserved_tokens,
-      this.inv.reserved_cost,
-      this.inv.reserved_cost,
-    );
+    const reserved = this.reserved();
+    this.resolution.commit({
+      invocationId: this.inv.id,
+      campaignId: this.campaignId,
+      fromStates: ["prepared", "dispatching", "running", "uncertain"],
+      toState: "failed_known",
+      error: String(err),
+      // No actualTokens actualCost: the usage is unknown, so it must not be
+      // presented as measured usage. The budget still conservatively charges
+      // the reserve through liability -> final.
+      budget: {
+        action: "reconcile",
+        reserved,
+        actual: reserved,
+        source: "model.stream.transport_error",
+      },
+      lateBody: { kind: "model_transport_error", error: String(err) },
+    });
   }
 }
 
