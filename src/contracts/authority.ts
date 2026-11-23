@@ -3,8 +3,9 @@ import type { ControllerLease, RunLease } from "../domain/types.ts";
 /**
  * Who is allowed to write business state. This is a server-internal contract:
  * it is never a model tool parameter, never parsed from an HTTP body, and
- * never echoed back to a worker. C11 will require every production write path
- * to build one from a live lease or an explicit recovery/archival context.
+ * never echoed back to a worker. Production worker paths build one from their
+ * live lease; control-plane and recovery paths carry an explicit source and
+ * reason, so an audit can always tell a legitimate write from a stale worker.
  */
 export type WriteAuthoritySource = "worker" | "controller" | "recovery" | "archival" | "system";
 

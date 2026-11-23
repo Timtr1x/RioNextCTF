@@ -2,6 +2,7 @@ import { Agent, type AgentEvent, type AgentTool } from "@earendil-works/pi-agent
 import { Type, type TProperties } from "typebox";
 import { loadPrompt } from "../../context/builder.ts";
 import { projectGraphItems } from "../../context/model-view.ts";
+import type { WriteAuthority } from "../../contracts/authority.ts";
 import type { FinalizationConfig } from "../../contracts/finalization.ts";
 import {
   frameworkReason,
@@ -33,6 +34,10 @@ import type { KaliRuntime } from "../../tools/kali-runtime.ts";
 import { actWorld, inspectWorld, type LabWorld } from "../../tools/synthetic.ts";
 import type { StreamFn as PiStreamFn } from "@earendil-works/pi-agent-core";
 import { SCRIPTED_MODEL, type TurnChooser, createScriptedStreamFn } from "./scripted-stream.ts";
+
+function isAuthorityLoss(err: unknown): boolean {
+  return err instanceof DomainError && (err.code === "lease_lost" || err.code === "stale_fence");
+}
 
 export const TOOL_STDOUT_PREVIEW = 50_000;
 export const TOOL_STDERR_PREVIEW = 2000;
@@ -117,6 +122,11 @@ export class PiWorker implements WorkerRuntime {
     this.agent?.clearAllQueues();
   }
 
+  /** Explicit provenance for every business-state write this worker makes. */
+  private authority(lease: RunLease): WriteAuthority {
+    return { source: "worker", producer: lease.run_id, run: lease };
+  }
+
   async start(lease: RunLease, context: ContextPack, signal: AbortSignal): Promise<void> {
     this.abortCtrl = new AbortController();
     signal.addEventListener("abort", () => this.abort());
@@ -150,7 +160,11 @@ export class PiWorker implements WorkerRuntime {
     // Keep the provider's own words: a dead run without the reason ("http_500",
     // a timeout, a connection reset) can only be diagnosed by guessing.
     const failureDetail = lastAssistant(this.agent?.state.messages ?? [])?.errorMessage ?? null;
-    this.deps.storage.recordPrimaryStop(lease.campaign_id, lease.run_id, trigger, lease.step_id, failureDetail);
+    // Diagnostic only: a fenced run must not crash the harness while the
+    // storage layer (correctly) refuses its finalization bookkeeping.
+    this.recordIfAuthorized(() =>
+      this.deps.storage.recordPrimaryStop(lease.campaign_id, lease.run_id, trigger, lease.step_id, failureDetail, this.authority(lease)),
+    );
     if (this.outcome && isSemanticDisposition(this.outcome.reason) && this.outcome.finish_requested) {
       this.phase = "settled";
       return this.outcome;
@@ -186,7 +200,14 @@ export class PiWorker implements WorkerRuntime {
     trigger: "natural_stop" | "turn_cap" | "tool_cap",
   ): Promise<TaskOutcome | null> {
     this.phase = "finalizing";
-    this.deps.storage.beginFinalization(lease.campaign_id, lease.run_id, trigger, lease.step_id);
+    try {
+      this.deps.storage.beginFinalization(lease.campaign_id, lease.run_id, trigger, lease.step_id, this.authority(lease));
+    } catch (err) {
+      // Losing authority cancels the finalizer attempt: it cannot legally
+      // produce a first-time verdict anyway.
+      if (isAuthorityLoss(err)) return null;
+      throw err;
+    }
     const before = this.modelGateway?.modelSends ?? 0;
     const tools = [this.finishStepTool(lease, "finalizer")];
     const pack: ContextPack = {
@@ -200,15 +221,30 @@ export class PiWorker implements WorkerRuntime {
       await this.runAgentLoop(lease, pack, tools, 1, "finalizing");
     } catch (err) {
       this.finalizerModelSends = (this.modelGateway?.modelSends ?? 0) - before;
-      this.deps.storage.markFinalizationFailed(lease.campaign_id, lease.run_id, String(err), lease.step_id);
+      this.recordIfAuthorized(() =>
+        this.deps.storage.markFinalizationFailed(lease.campaign_id, lease.run_id, String(err), lease.step_id, this.authority(lease)),
+      );
       return null;
     }
     this.finalizerModelSends = (this.modelGateway?.modelSends ?? 0) - before;
     if (this.outcome && isSemanticDisposition(this.outcome.reason) && this.outcome.finish_requested) {
       return this.outcome;
     }
-    this.deps.storage.markFinalizationFailed(lease.campaign_id, lease.run_id, "no_legal_finish", lease.step_id);
+    this.recordIfAuthorized(() =>
+      this.deps.storage.markFinalizationFailed(lease.campaign_id, lease.run_id, "no_legal_finish", lease.step_id, this.authority(lease)),
+    );
     return null;
+  }
+
+  /** Finalization bookkeeping is diagnostic: a fenced run skips it instead of
+   *  turning a lease loss into an unhandled harness failure. */
+  private recordIfAuthorized(write: () => void): void {
+    try {
+      write();
+    } catch (err) {
+      if (isAuthorityLoss(err)) return;
+      throw err;
+    }
   }
 
   private async runAgentLoop(
@@ -264,7 +300,7 @@ export class PiWorker implements WorkerRuntime {
           .map((c) => ("text" in c && typeof c.text === "string" ? c.text : ""))
           .join("");
         const raw = text + JSON.stringify(result.details ?? {});
-        ingestToolOutputAsData(this.deps.storage, lease.campaign_id, lease.run_id, raw, lease);
+        ingestToolOutputAsData(this.deps.storage, lease.campaign_id, lease.run_id, raw, this.authority(lease));
         const art = await this.deps.storage.putArtifact(lease.campaign_id, raw.slice(0, 200_000), "application/json", lease.run_id);
         if (isEnvTool(toolCall.name)) {
           this.deps.storage.recordObservation({
@@ -282,7 +318,7 @@ export class PiWorker implements WorkerRuntime {
             ),
             skip_progress: true,
             request_review: false,
-            lease,
+            authority: this.authority(lease),
           });
         }
         if (
@@ -539,6 +575,7 @@ export class PiWorker implements WorkerRuntime {
             fact_ids: [...this.submittedFacts],
             finding_ids: [...this.submittedFindings],
             source,
+            authority: this.authority(lease),
           });
           if (result.conflict) {
             return {
@@ -677,6 +714,7 @@ export class PiWorker implements WorkerRuntime {
           note: p.note,
           next: p.next,
           payload: { mode: this.mode, step_id: lease.step_id },
+          authority: this.authority(lease),
         });
         return ok({ saved: true, checkpoint_id: saved.id, note: p.note, next: p.next ?? null });
       }),
@@ -698,7 +736,7 @@ export class PiWorker implements WorkerRuntime {
               no_change_reason: p.no_change_reason,
               read_set: [...this.readSetByKey.values()],
               reviewed_through_seq: context.manifest.graph_snapshot_seq,
-              lease,
+              authority: this.authority(lease),
             });
             return ok(result);
           } catch (err) {
@@ -714,7 +752,7 @@ export class PiWorker implements WorkerRuntime {
           summary: Type.String(),
           reviewed_note: Type.Optional(Type.String()),
         }), async (_id, params) => {
-          s.markFinishRequested(lease.campaign_id, lease.run_id, lease.fence);
+          s.markFinishRequested(lease.campaign_id, lease.run_id, lease.fence, this.authority(lease));
           const p = params as { summary: string };
           this.outcome = this.makeOutcome(lease, "resolved", p.summary, true);
           return { ...ok({ finish: true }), terminate: true };
@@ -741,7 +779,7 @@ export class PiWorker implements WorkerRuntime {
             artifact_refs: [art.id],
             conditions: p.conditions ?? {},
             env_rev: String((s.getWorld<LabWorld>(lease.campaign_id, { env_rev: "env-1" } as LabWorld) as LabWorld).env_rev ?? "env-1"),
-            lease,
+            authority: this.authority(lease),
           });
           this.recordSubmit("obs", result.canonical_ids.observation_id);
           return ok(result);
@@ -764,7 +802,7 @@ export class PiWorker implements WorkerRuntime {
             support_refs: p.support_refs,
             conditions: p.conditions ?? {},
             source_grade: p.source_grade,
-            lease,
+            authority: this.authority(lease),
           });
           this.recordSubmit("fact", result.canonical_ids.fact_id);
           return ok(result);
@@ -787,7 +825,7 @@ export class PiWorker implements WorkerRuntime {
             dedup_key: p.dedup_key,
             impact: p.impact,
             model_confidence: p.model_confidence,
-            lease,
+            authority: this.authority(lease),
           });
           this.recordSubmit("find", result.canonical_ids.finding_id);
           return ok(result);
@@ -854,7 +892,7 @@ export class PiWorker implements WorkerRuntime {
             fingerprint,
             reopen_rule: { kind: "never" },
             retry_reason: p.retry_reason,
-            lease,
+            authority: this.authority(lease),
             input_refs: inputRefs,
           });
           return ok(result);
@@ -864,7 +902,7 @@ export class PiWorker implements WorkerRuntime {
         }), async (_id, params) => {
           const world = s.getWorld<LabWorld>(lease.campaign_id, { env_rev: "env-1" } as LabWorld);
           const result = inspectWorld(world, (params as { target: string }).target);
-          s.saveWorld(lease.campaign_id, result.world);
+          s.saveWorld(lease.campaign_id, result.world, this.authority(lease));
           return ok({ observation: result.observation, subject: result.subject });
         }),
         tool("world_act", "Act in synthetic world", Type.Object({
@@ -874,7 +912,7 @@ export class PiWorker implements WorkerRuntime {
           const world = s.getWorld<LabWorld>(lease.campaign_id, { env_rev: "env-1" } as LabWorld);
           const p = params as { action: string; arg?: string };
           const result = actWorld(world, p.action, p.arg);
-          s.saveWorld(lease.campaign_id, result.world);
+          s.saveWorld(lease.campaign_id, result.world, this.authority(lease));
           return ok({ observation: result.observation, subject: result.subject, transient: result.transient ?? false });
         }),
         tool("kali_run", KALI_RUN_DESCRIPTION, KALI_RUN_PARAMETERS, async (_id, _params) => {

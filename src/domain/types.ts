@@ -336,6 +336,15 @@ export const EVENT_TYPES = [
   "step.retired",
   "run.claimed",
   "run.finished",
+  // A finish was received/accepted inside the run lease but never applied as
+  // a conclusion: a successor run owns the work, or the step is conservatively
+  // parked because unknown external effects may exist. Archives the outcome
+  // without touching the step/campaign or projecting verification/coverage.
+  "run.finish_archived",
+  // A formal finish receipt exists but its recorded identity or payload hash
+  // no longer matches the run row (or it cannot be parsed). Fail-closed audit
+  // marker; the run is left untouched rather than re-derived from the row.
+  "run.finish_acceptance_rejected",
   "invocation.prepared",
   "invocation.dispatched",
   "observation.recorded",

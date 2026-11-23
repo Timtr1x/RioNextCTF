@@ -163,6 +163,8 @@ OpenCode Go（`opencode.ai`）请求会自动带 `x-opencode-session`（战役�
 
 `status` 会打 主动交卷率、补交成功率、最终协议完整率（由 `run.finish_submitted` / `run.finalization_started` 等事件计算）。
 
+收卷分两阶段：`run.finish_submitted` 是“已在租约内接收”（同时写入 finish receipt），`run.finished` 才是“已应用为结论”。应用阶段若发现后继 Run 已接管同一 step，或 step 因未知外部效果保守停在 `recovery_pending`，只发 `run.finish_archived`：run 记为已结束，但不改 step/campaign，也不投影 verification/coverage。receipt 损坏或与 run 的不可变身份不一致时，发一次 `run.finish_acceptance_rejected` 并 fail-closed，绝不回退成 legacy payload 应用。
+
 ## 预算和租约
 
 默认 1000 次调用、1000 万 tokens。模型发送和工具调用各算 1 次调用。Execute 租约 60 分钟。high thinking 单次流式最多约 600 秒，一个片段里多轮模型+Kali 要能在租约内结束。

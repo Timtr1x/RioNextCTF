@@ -1,4 +1,5 @@
 import type { CoverageResultItem, TaskOutcome, TaskOutcomeReason, VerificationResult, WakeCondition } from "../domain/types.ts";
+import type { WriteAuthority } from "./authority.ts";
 
 export type WorkerPhase = "primary" | "finalizing" | "settled";
 
@@ -80,6 +81,34 @@ export interface SubmitRunOutcomeArgs {
   observation_ids: string[];
   fact_ids: string[];
   finding_ids: string[];
+  source: "primary" | "finalizer";
+  /** Production worker path: proves run/controller authority inside the txn.
+   *  Omitted only by legacy/system seeding (no worker lease). */
+  authority?: WriteAuthority;
+}
+
+/**
+ * The durable receipt for an accepted finish. Reception and application are
+ * separate phases: the receipt is written inside the run lease (state,
+ * deadline, fence, controller generation and lock all proven then) and the
+ * application later must use THESE values — never the then-current row — so a
+ * takeover cannot backfill its own fence into an old payload.
+ *
+ * `payload_hash` is computed over the canonical finish content only. It never
+ * covers lease/deadline/attempt metadata, so a heartbeat renewal between two
+ * deliveries of the same submission can never turn a duplicate into a
+ * submission_conflict.
+ */
+export interface FinishAcceptance {
+  submission_id: string;
+  /** Run owner that was proven at acceptance time. */
+  owner: string;
+  controller_generation: number | null;
+  fence: number;
+  payload_hash: string;
+  /** Event sequence of the originating run.finish_submitted event. */
+  accepted_seq: number;
+  accepted_at: string;
   source: "primary" | "finalizer";
 }
 

@@ -228,5 +228,7 @@ export function seedChallengeStep(storage: StorageService, campaignId: string, s
     fingerprint: seed.fingerprint,
     reopen_rule: { kind: "always" },
     priority: 10,
+    // CLI seeding is the trusted control plane, declared explicitly.
+    authority: { source: "system", producer: "cli", reason: "challenge_seed_step" },
   });
 }

@@ -1,5 +1,6 @@
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { AssistantMessageEventStream, Context, Model } from "@earendil-works/pi-ai";
+import type { WriteAuthority } from "../contracts/authority.ts";
 import { DomainError, denied } from "../domain/errors.ts";
 import { hashJson } from "../domain/fingerprint.ts";
 import type { EffectClass, RunLease } from "../domain/types.ts";
@@ -37,8 +38,16 @@ export function guardToolArgs(storage: StorageService, campaignId: string, args:
   return null;
 }
 
-export function ingestToolOutputAsData(storage: StorageService, campaignId: string, runId: string, text: string, lease?: RunLease): void {
+export function ingestToolOutputAsData(
+  storage: StorageService,
+  campaignId: string,
+  runId: string,
+  text: string,
+  authorityOrLease?: WriteAuthority | RunLease,
+): void {
   if (!isPolicyInjectionText(text)) return;
+  const authority = authorityOrLease && "source" in authorityOrLease ? authorityOrLease : undefined;
+  const lease = authorityOrLease && !("source" in authorityOrLease) ? authorityOrLease : undefined;
   try {
     storage.recordObservation({
       campaign_id: campaignId,
@@ -51,6 +60,7 @@ export function ingestToolOutputAsData(storage: StorageService, campaignId: stri
       artifact_refs: [],
       conditions: {},
       env_rev: storage.getCampaign(campaignId).spec.environment_revision,
+      authority,
       lease,
     });
   } catch (err) {
@@ -145,13 +155,16 @@ export class ModelGateway {
     }
     if (String(run.state) !== "claimed" && String(run.state) !== "running") return "run_not_live";
     if (Number(run.fence) !== this.lease.fence) return "stale_fence";
-    if (run.controller_generation != null) {
-      // L09: the claiming controller generation must still hold the lock.
-      const lock = this.storage.store.db
-        .prepare("SELECT 1 FROM controller_locks WHERE campaign_id = ? AND generation = ? AND lease_until > ?")
-        .get(this.lease.campaign_id, Number(run.controller_generation), Date.now());
-      if (!lock) return "controller_lost";
-    }
+    // Same rule as assertWorkerWrite: a run without a controller generation
+    // (pre-v6 row) is never a valid worker, and the owning generation must
+    // still hold the live lock.
+    if (run.controller_generation == null) return "controller_lost";
+    const runOwner = String(run.lease_owner ?? "");
+    if (!runOwner) return "controller_lost";
+    const lock = this.storage.store.db
+      .prepare("SELECT 1 FROM controller_locks WHERE campaign_id = ? AND owner = ? AND generation = ? AND lease_until > ?")
+      .get(this.lease.campaign_id, runOwner, Number(run.controller_generation), Date.now());
+    if (!lock) return "controller_lost";
     // Fresh DB deadline, not the snapshot taken when the lease was created.
     if (Date.now() > Number(run.deadline_ms)) return "lease_expired";
     return null;
@@ -322,6 +335,11 @@ export class ToolGateway {
     this.closed = true;
   }
 
+  /** Explicit provenance for every business-state write this gateway makes. */
+  private authority(): WriteAuthority {
+    return { source: "worker", producer: this.lease.run_id, run: this.lease };
+  }
+
   async admit(req: ToolInvokeRequest): Promise<ToolInvokeResult> {
     if (this.closed) {
       return { invocation_id: "none", blocked: true, reason: "gateway_closed", allowed: false };
@@ -333,6 +351,24 @@ export class ToolGateway {
     const run = this.storage.getRun(this.lease.run_id);
     if (Number(run.fence) !== this.lease.fence) {
       return { invocation_id: "none", blocked: true, reason: "stale_fence", allowed: false };
+    }
+    // Run state, controller generation and its live lock are authority for
+    // every tool, non-env ones included: a taken-over run may not keep
+    // mutating plan state or minting checkpoints even without an env send.
+    const runState = String(run.state);
+    if (runState !== "claimed" && runState !== "running") {
+      return { invocation_id: "none", blocked: true, reason: "run_not_live", allowed: false };
+    }
+    const runGeneration = run.controller_generation == null ? null : Number(run.controller_generation);
+    const runOwner = String(run.lease_owner ?? "");
+    if (runGeneration == null || !runOwner) {
+      return { invocation_id: "none", blocked: true, reason: "controller_lost", allowed: false };
+    }
+    const lock = this.storage.store.db
+      .prepare("SELECT 1 FROM controller_locks WHERE campaign_id = ? AND owner = ? AND generation = ? AND lease_until > ?")
+      .get(this.lease.campaign_id, runOwner, runGeneration, Date.now());
+    if (!lock) {
+      return { invocation_id: "none", blocked: true, reason: "controller_lost", allowed: false };
     }
     const terminal = req.controlPlane === "terminal";
     if (!terminal) {
@@ -359,11 +395,6 @@ export class ToolGateway {
       );
       if (used >= this.maxToolCalls) {
         return { invocation_id: "none", blocked: true, reason: "run_tool_cap", allowed: false };
-      }
-    } else {
-      const runState = this.storage.getRun(this.lease.run_id);
-      if (String(runState.state) === "finished" && !runState.finish_payload_json) {
-        return { invocation_id: "none", blocked: true, reason: "run_finished", allowed: false };
       }
     }
     if (req.envTool) {
@@ -396,7 +427,7 @@ export class ToolGateway {
         }
         this.toolSends += 1;
         this.envSends += 1;
-        ingestToolOutputAsData(this.storage, this.lease.campaign_id, this.lease.run_id, JSON.stringify(req.args ?? {}), this.lease);
+        ingestToolOutputAsData(this.storage, this.lease.campaign_id, this.lease.run_id, JSON.stringify(req.args ?? {}), this.authority());
         return { invocation_id: timed.value.invocation_id, blocked: false, allowed: true };
       } catch (err) {
         const reason = err instanceof DomainError ? err.code : String(err);
@@ -404,7 +435,7 @@ export class ToolGateway {
       }
     }
     if (terminal) {
-      ingestToolOutputAsData(this.storage, this.lease.campaign_id, this.lease.run_id, JSON.stringify(req.args ?? {}), this.lease);
+      ingestToolOutputAsData(this.storage, this.lease.campaign_id, this.lease.run_id, JSON.stringify(req.args ?? {}), this.authority());
       return { invocation_id: "terminal", blocked: false, allowed: true };
     }
     if (!this.budget.canAdmit(this.lease.campaign_id, 1, 0, 0)) {
@@ -430,7 +461,7 @@ export class ToolGateway {
     this.toolSends += 1;
     this.invocations.mark(inv.id, "completed");
     this.budget.settle(this.lease.campaign_id, inv.id, 1, 0, 0, 1, 0, 0);
-    ingestToolOutputAsData(this.storage, this.lease.campaign_id, this.lease.run_id, JSON.stringify(req.args ?? {}), this.lease);
+    ingestToolOutputAsData(this.storage, this.lease.campaign_id, this.lease.run_id, JSON.stringify(req.args ?? {}), this.authority());
     return { invocation_id: inv.id, blocked: false, allowed: true };
   }
 }

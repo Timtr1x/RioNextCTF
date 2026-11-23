@@ -10,6 +10,7 @@ import type { CampaignSpec, CampaignState, ControllerLease, RunLease, TaskOutcom
 import { decideChooser, executeChooser } from "../eval/demo-policy.ts";
 import { Semaphore } from "../gateway/semaphore.ts";
 import { commitCompletion, enterClosing } from "./close.ts";
+import { RunScope } from "./run-scope.ts";
 import { BudgetLedger } from "../gateway/budget-ledger.ts";
 import { DispatchGate } from "../gateway/dispatch.ts";
 import { ModelGateway, ToolGateway } from "../gateway/gateways.ts";
@@ -62,6 +63,8 @@ export class Engine {
   lastWorker: PiWorker | null = null;
   /** Live workers this process drives, by run id. Cancel/close abort them all. */
   private readonly activeWorkers = new Map<string, PiWorker>();
+  /** One lifetime scope per live run: timers, listeners, gateways, sessions. */
+  private readonly runScopes = new Map<string, RunScope>();
   /** Controller leases this engine currently holds, by campaign id. */
   private readonly controllerLeases = new Map<string, ControllerLease>();
   /** Shared provider concurrency cap across all runs (and contest siblings). */
@@ -152,7 +155,7 @@ export class Engine {
     const existing = this.storage.store.db.prepare("SELECT id FROM campaigns WHERE id = ?").get(spec.campaign_id);
     if (existing) throw new DomainError("campaign_exists", "campaign already exists", "conflict");
     const rec = this.storage.createCampaign(spec);
-    this.storage.saveWorld(spec.campaign_id, freshWorld());
+    this.storage.saveWorld(spec.campaign_id, freshWorld(), { source: "system", producer: "engine", reason: "campaign_seed" });
     this.log(`created campaign ${rec.id} state=${rec.state}`);
     return { id: rec.id, state: rec.state };
   }
@@ -213,7 +216,13 @@ export class Engine {
     this.controllerLeases.delete(campaignId);
     for (const [runId, worker] of this.activeWorkers) {
       try {
-        if (this.storage.getRun(runId).campaign_id === campaignId) worker.abort();
+        if (this.storage.getRun(runId).campaign_id === campaignId) {
+          // The scope aborts the worker and closes its gateway admissions;
+          // worker.abort() stays as a belt-and-braces for scope-less callers.
+          const scope = this.runScopes.get(runId);
+          if (scope) scope.abort("controller_lost");
+          else worker.abort();
+        }
       } catch {
         // row gone or already stopped
       }
@@ -239,12 +248,14 @@ export class Engine {
   cancel(campaignId: string): number {
     const epoch = this.storage.persistCancel(campaignId, { kind: "user", id: "cli" });
     for (const [runId, worker] of this.activeWorkers) {
-      if (runId && this.storage.getRun(runId).campaign_id === campaignId) {
-        try {
-          worker.abort();
-        } catch {
-          // already stopped
+      try {
+        if (runId && this.storage.getRun(runId).campaign_id === campaignId) {
+          const scope = this.runScopes.get(runId);
+          if (scope) scope.abort("campaign_cancelled");
+          else worker.abort();
         }
+      } catch {
+        // already stopped
       }
     }
     this.kali.kill(campaignId);
@@ -429,6 +440,7 @@ export class Engine {
         artifact_refs: [art.id],
         conditions: {},
         env_rev: this.storage.getCampaign(campaignId).spec.environment_revision,
+        authority: { source: "recovery", producer: "engine", reason: "kali_operation_ingest" },
       });
     } catch {
       // missing files or finished run: leave the operations row as the record
@@ -706,42 +718,72 @@ export class Engine {
     const worker = this.factory.create(lease.mode, lease.run_id) as unknown as PiWorker;
     this.lastWorker = worker;
     this.activeWorkers.set(lease.run_id, worker);
-    // Keep the short run lease alive while this process is actually working.
-    // If the process dies the renewals stop, and recoverStaleRuns reclaims the
-    // run within ~run_lease_ms instead of the full controller-lock TTL.
-    const camp = this.storage.getCampaign(lease.campaign_id);
-    const workerCtrl: ControllerLease | null =
-      lease.controller_generation != null
-        ? { campaign_id: lease.campaign_id, owner: lease.lease_owner, generation: lease.controller_generation }
-        : null;
-    const heartbeat = setInterval(() => {
-      if (!workerCtrl) return; // pre-v6 lease: cannot renew, expiry reclaims it
-      try {
-        const renewed = this.storage.heartbeatRun(workerCtrl, { run_id: lease.run_id, fence: lease.fence }, this.leaseDeadline(camp));
-        if (!renewed.renewed) {
-          // Lease lost: stop this worker admitting new calls; the settle path
-          // records the outcome. Never keep working after a failed renewal.
-          try {
-            worker.abort();
-          } catch {
-            // already stopped
-          }
-        }
-      } catch {
-        // DB closing or run row gone; the settle path surfaces real errors.
-      }
-    }, this.config.heartbeat_ms);
-    heartbeat.unref();
+    // Every resource this run owns dies with the scope, on success and on
+    // every exception path — including a failure while the run is still being
+    // set up (campaign read, registration, heartbeat timer creation).
+    let scope: RunScope | null = null;
     try {
+      const runScope = new RunScope();
+      scope = runScope;
+      this.runScopes.set(lease.run_id, runScope);
+      runScope.defer(() => {
+        this.activeWorkers.delete(lease.run_id);
+        this.runScopes.delete(lease.run_id);
+      });
+      runScope.onAbort(() => {
+        try {
+          worker.abort();
+        } catch {
+          // already stopped
+        }
+        try {
+          worker.modelGateway?.closeAdmission();
+          worker.toolGateway?.closeAdmission();
+        } catch {
+          // a gateway that cannot close must not keep another cleanup from running
+        }
+      });
+      // Session cleanup runs for both the applied and the failed path.
+      runScope.defer(() => this.kali.closePlaywrightSession(this.kaliOptsForRun(lease)));
+      // Keep the short run lease alive while this process is actually working.
+      // If the process dies the renewals stop, and recoverStaleRuns reclaims the
+      // run within ~run_lease_ms instead of the full controller-lock TTL.
+      const camp = this.storage.getCampaign(lease.campaign_id);
+      const workerCtrl: ControllerLease | null =
+        lease.controller_generation != null
+          ? { campaign_id: lease.campaign_id, owner: lease.lease_owner, generation: lease.controller_generation }
+          : null;
+      runScope.interval(() => {
+        if (!workerCtrl) return; // pre-v6 lease: cannot renew, expiry reclaims it
+        try {
+          const renewed = this.storage.heartbeatRun(workerCtrl, { run_id: lease.run_id, fence: lease.fence }, this.leaseDeadline(camp));
+          if (!renewed.renewed) {
+            // Lease lost: stop this worker admitting new calls; the settle path
+            // records the outcome. Never keep working after a failed renewal.
+            runScope.abort("lease_lost");
+          }
+        } catch {
+          // DB closing or run row gone; the settle path surfaces real errors.
+        }
+      }, this.config.heartbeat_ms);
       const ctx = buildContextPack(this.storage, lease, { schema_version: SCHEMA_VERSION });
-      const ctrl = new AbortController();
-      await worker.start(lease, ctx, ctrl.signal);
+      await worker.start(lease, ctx, runScope.signal);
       const outcome = await worker.settle();
-      this.storage.finishRun(lease.campaign_id, lease.run_id, outcome, {
+      const applied = this.storage.finishRun(lease.campaign_id, lease.run_id, outcome, {
         fence: lease.fence,
         controller_generation: lease.controller_generation,
       });
-      this.kali.closePlaywrightSession(this.kaliOptsForRun(lease));
+      if (!applied.applied) {
+        // The run may have crossed its deadline between finish acceptance and
+        // this settle. The finish was accepted inside the lease, so apply the
+        // receipt through the trusted recovery path instead of dropping it.
+        this.storage.applyAcceptedFinish(lease.campaign_id, lease.run_id, {
+          source: "recovery",
+          producer: "engine",
+          reason: "worker_settle_after_receipt",
+          run: lease,
+        });
+      }
       if (worker.modelGateway) this.modelSends += worker.modelGateway.modelSends;
       if (worker.toolGateway) {
         this.toolSends += worker.toolGateway.toolSends;
@@ -749,8 +791,19 @@ export class Engine {
       }
       return outcome;
     } finally {
-      clearInterval(heartbeat);
-      this.activeWorkers.delete(lease.run_id);
+      if (scope) {
+        scope.dispose();
+      } else {
+        // Scope construction itself failed: still release the registry entry
+        // and the browser session this run may have opened.
+        this.activeWorkers.delete(lease.run_id);
+        this.runScopes.delete(lease.run_id);
+        try {
+          this.kali.closePlaywrightSession(this.kaliOptsForRun(lease));
+        } catch {
+          // best effort, same contract as the scoped defer
+        }
+      }
     }
   }
 
@@ -985,6 +1038,14 @@ export class Engine {
   }
 
   close(): void {
+    for (const scope of this.runScopes.values()) {
+      try {
+        scope.dispose();
+      } catch {
+        // one broken cleanup must not leak the remaining scopes
+      }
+    }
+    this.runScopes.clear();
     for (const worker of this.activeWorkers.values()) {
       try {
         worker.abort();

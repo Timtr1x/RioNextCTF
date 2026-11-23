@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isWorkerAuthority, type WriteAuthority } from "../contracts/authority.ts";
 import { DomainError, conflict, denied, invalidInput } from "../domain/errors.ts";
 import { newId, newCorrelationId } from "../domain/ids.ts";
 import { evalPredicate, type FactLookup } from "../domain/predicates.ts";
@@ -39,6 +40,7 @@ import {
   isSemanticDisposition,
   parseFinishInput,
   stepRequiresEvidence,
+  type FinishAcceptance,
   type FinishPayload,
   type FinalizationStats,
   type PrimaryStopTrigger,
@@ -60,6 +62,17 @@ export interface IdempotentResult {
 }
 
 export const MAX_STEP_ATTEMPTS = 5;
+
+/**
+ * Parsed finish receipt state. "none" is a pre-C11 legacy payload and may only
+ * be consumed by the explicit legacy recovery path; "corrupt" means the run
+ * carries a receipt that cannot be parsed and must fail closed — it can never
+ * fall back to legacy application.
+ */
+type FinishAcceptanceState =
+  | { kind: "none" }
+  | { kind: "corrupt"; error: string }
+  | { kind: "ok"; receipt: FinishAcceptance };
 
 /**
  * A framework stop is not a conclusion about the step: the worker died on a
@@ -247,26 +260,55 @@ export class StorageService {
     });
   }
 
+  /**
+   * Settle runs whose finish was received before the process died.
+   *
+   * The selection deliberately includes `lease_expired`: a receipt accepted
+   * inside a valid lease must not become unreachable forever just because a
+   * later recovery tick revoked the run first. Repeated recovery is
+   * idempotent — the run state CAS in applyFinishTx only moves a live or
+   * lease-expired row once.
+   */
   private recoverPendingFinishesTx(campaignId: string): number {
-    const pending = this.store.db
+    const candidates = this.store.db
       .prepare(
-        "SELECT * FROM task_runs WHERE campaign_id = ? AND mode = 'execute' AND state IN ('claimed','running')",
+        `SELECT * FROM task_runs
+         WHERE campaign_id = ? AND mode = 'execute'
+           AND (
+             (state IN ('claimed','running') AND (finish_payload_json IS NOT NULL OR finish_requested = 1 OR finalize_attempted = 1))
+             OR (state = 'lease_expired' AND finish_payload_json IS NOT NULL)
+           )`,
       )
       .all(campaignId) as Record<string, unknown>[];
     let n = 0;
-    for (const run of pending) {
+    for (const run of candidates) {
       const runId = String(run.id);
       const payloadJson = run.finish_payload_json ? String(run.finish_payload_json) : "";
+      const recovery: WriteAuthority = {
+        source: "recovery",
+        producer: `recover:${runId}`,
+        reason: "accepted_finish_recovered",
+      };
       if (payloadJson) {
-        const outcome = this.outcomeFromFinishPayload(run, payloadJson);
-        this.finishRun(campaignId, runId, outcome);
-        n += 1;
+        // A formal receipt is applied through its own recorded identity; a
+        // legacy payload (pre-C11) is consumed only by this explicit recovery.
+        const acceptance = this.finishAcceptanceOf(run);
+        if (acceptance.kind === "corrupt") {
+          this.recordFinishAcceptanceRejection(campaignId, runId, `receipt_corrupt:${acceptance.error}`);
+          continue;
+        }
+        const applied = this.applyAcceptedFinishTx(campaignId, runId, acceptance.kind === "none");
+        if (applied.applied) n += 1;
         continue;
       }
       if (Number(run.finish_requested) === 1 || Number(run.finalize_attempted) === 1) {
         const outcome = this.frameworkRunOutcome(run, "incomplete_protocol", "missing finish payload");
-        this.finishRun(campaignId, runId, outcome);
-        n += 1;
+        const applied = this.applyFinishTx(campaignId, run, outcome, {
+          fence: Number(run.fence),
+          allowedStates: ["claimed", "running"],
+          authority: { ...recovery, reason: "finalization_without_payload" },
+        });
+        if (applied.applied) n += 1;
       }
     }
     return n;
@@ -822,10 +864,13 @@ export class StorageService {
     request_review?: boolean;
     /** Worker writes carry their lease; the write transaction re-verifies it. */
     lease?: RunLease;
+    /** Explicit provenance for this write (C11). Production worker paths use
+     *  `{ source: "worker", run: lease }`; seeding may use `system`. */
+    authority?: WriteAuthority;
   }): IdempotentResult {
     return this.submit(args.campaign_id, args.producer_id, args.submission_id, args, () => {
       this.assertRun(args.campaign_id, args.run_id);
-      if (args.lease) this.assertWorkerWrite(args.lease);
+      this.assertWriteAuthority(args.campaign_id, args.authority, args.lease, args.run_id);
       const now = nowIso();
       const id = newId("obs");
       const seq = this.appendEvent(
@@ -881,10 +926,12 @@ export class StorageService {
     request_review?: boolean;
     /** Worker writes carry their lease; the write transaction re-verifies it. */
     lease?: RunLease;
+    /** Explicit provenance for this write (C11). */
+    authority?: WriteAuthority;
   }): IdempotentResult {
     return this.submit(args.campaign_id, args.producer_id, args.submission_id, args, (): IdempotentResult => {
       this.assertRun(args.campaign_id, args.run_id);
-      if (args.lease) this.assertWorkerWrite(args.lease);
+      this.assertWriteAuthority(args.campaign_id, args.authority, args.lease, args.run_id);
       const supportOk = args.support_refs.length > 0 && this.refsExist(args.campaign_id, args.support_refs);
       if (!supportOk) {
         return {
@@ -978,10 +1025,12 @@ export class StorageService {
     model_confidence?: number;
     /** Worker writes carry their lease; the write transaction re-verifies it. */
     lease?: RunLease;
+    /** Explicit provenance for this write (C11). */
+    authority?: WriteAuthority;
   }): IdempotentResult {
     return this.submit(args.campaign_id, args.producer_id, args.submission_id, args, (): IdempotentResult => {
       this.assertRun(args.campaign_id, args.run_id);
-      if (args.lease) this.assertWorkerWrite(args.lease);
+      this.assertWriteAuthority(args.campaign_id, args.authority, args.lease, args.run_id);
       if (args.evidence_refs.length === 0 || !this.refsExist(args.campaign_id, args.evidence_refs)) {
         return {
           status: "ok" as const,
@@ -1113,9 +1162,11 @@ export class StorageService {
     retry_reason?: string;
     /** Worker writes carry their lease; the write transaction re-verifies it. */
     lease?: RunLease;
+    /** Explicit provenance for this write (C11). */
+    authority?: WriteAuthority;
   }): IdempotentResult {
     return this.submit(args.campaign_id, args.producer_id, args.submission_id, args, (): IdempotentResult => {
-      if (args.lease) this.assertWorkerWrite(args.lease);
+      this.assertWriteAuthority(args.campaign_id, args.authority, args.lease, args.run_id);
       this.assertRefsSameCampaign(args.campaign_id, args.goal_refs);
       if (args.input_refs) {
         for (const ref of args.input_refs) {
@@ -1212,9 +1263,11 @@ export class StorageService {
     reviewed_through_seq?: number;
     /** Worker writes carry their lease; the write transaction re-verifies it. */
     lease?: RunLease;
+    /** Explicit provenance for this write (C11). */
+    authority?: WriteAuthority;
   }): IdempotentResult {
     return this.submit(args.campaign_id, args.producer_id, args.submission_id, args, () => {
-      if (args.lease) this.assertWorkerWrite(args.lease);
+      this.assertWriteAuthority(args.campaign_id, args.authority, args.lease, args.run_id);
       const camp = this.getCampaign(args.campaign_id);
       if (args.read_set && args.read_set.length > 0) {
         const conflictEntry = this.readSetConflicts(args.campaign_id, args.read_set);
@@ -1249,8 +1302,15 @@ export class StorageService {
       const ids: Record<string, string> = {};
       let seq = camp.event_head;
       let material = false;
+      // Inner writes inherit the batch's proven authority; a bare system batch
+      // says so explicitly instead of silently taking the trusted path.
+      const inheritedAuthority: WriteAuthority =
+        args.authority ??
+        (args.lease
+          ? { source: "worker", producer: args.run_id, run: args.lease }
+          : { source: "system", producer: "applyProposalBatch", reason: "decision_batch_inner_write" });
       for (const op of ops) {
-        seq = this.applyOneOp(args.campaign_id, args.run_id, args.submission_id, op, ids);
+        seq = this.applyOneOp(args.campaign_id, args.run_id, args.submission_id, op, ids, inheritedAuthority);
         if (op.op === "propose_step" || op.op === "retire_step" || op.op === "propose_subgoal" || op.op === "retire_subgoal") {
           material = true;
         }
@@ -1558,6 +1618,10 @@ export class StorageService {
    * CAS never trusts the DB copy it just read. Recovery paths (pending-finish
    * replay) call without `expected`: they act as the trusted recovery actor and
    * re-validate the payload, revision and conflict rules that already exist.
+   *
+   * A run that carries a formal finish receipt is never applied through this
+   * legacy path: applyAcceptedFinish uses the receipt's recorded identity. This
+   * keeps a takeover from backfilling its own fence into an old payload.
    */
   finishRun(
     campaignId: string,
@@ -1571,6 +1635,17 @@ export class StorageService {
         | undefined;
       if (!run) throw invalidInput("run_not_found", "run not found");
       if (String(run.state) === "finished") return { applied: false };
+      if (!expected && run.finish_acceptance_json) {
+        // Trusted system/recovery caller settling a run that already carries a
+        // formal receipt: apply the receipt through its recorded identity, not
+        // through the current row or the caller's own fence.
+        return this.applyAcceptedFinish(campaignId, runId, {
+          source: "recovery",
+          producer: "finish_run",
+          reason: "receipt_application_from_finish_run",
+        });
+      }
+      if (run.finish_acceptance_json) return { applied: false };
       if (expected) {
         if (Number(run.fence) !== expected.fence) return { applied: false };
         if (
@@ -1589,86 +1664,359 @@ export class StorageService {
         }
         // The run must still be within its real lease to conclude by itself.
         if (Date.now() >= Number(run.deadline_ms)) return { applied: false };
+      } else if (String(run.state) !== "claimed" && String(run.state) !== "running") {
+        // Legacy no-receipt path: an expired run is never concluded here.
+        return { applied: false };
       }
       let appliedOutcome = outcome;
       if (run.finish_payload_json && run.mode === "execute") {
         appliedOutcome = this.outcomeFromFinishPayload(run, String(run.finish_payload_json));
       }
-      const now = nowIso();
-      const cas = this.store.db
+      return this.applyFinishTx(campaignId, run, appliedOutcome, {
+        fence: Number(run.fence),
+        allowedStates: ["claimed", "running"],
+        authority: { source: "system", producer: "finish_run", reason: "legacy_finish_apply" },
+      });
+    });
+  }
+
+  /**
+   * Apply an already-accepted finish through the trusted recovery path.
+   *
+   * `authority` must be an explicit recovery or controller identity: there is
+   * no anonymous/system shortcut. The receipt is the authority for the write:
+   * fence, owner and controller generation come from the acceptance snapshot,
+   * never from whatever the current caller holds. Re-running this after a
+   * crash is idempotent (the run state CAS applies once). If a successor run
+   * exists for the step, the old finish is archived only — it must not
+   * overwrite the successor's step/campaign state or project
+   * verification/coverage from a superseded run.
+   *
+   * A pre-C11 payload without a receipt is NOT applied here; only the
+   * explicit legacy recovery used by recoverPendingFinishesTx may consume it.
+   */
+  applyAcceptedFinish(
+    campaignId: string,
+    runId: string,
+    authority: WriteAuthority,
+  ): { applied: boolean; archived?: boolean; reason?: string } {
+    this.assertFinishApplicationAuthority(campaignId, authority);
+    return this.store.transaction(() => this.applyAcceptedFinishTx(campaignId, runId, false));
+  }
+
+  /** Only trusted recovery or a live controller may drive finish application. */
+  private assertFinishApplicationAuthority(campaignId: string, authority: WriteAuthority): void {
+    if (!authority || (authority.source !== "recovery" && authority.source !== "controller")) {
+      throw denied("finish_apply_authority", "applying a finish requires a recovery or controller authority");
+    }
+    if (authority.source === "recovery") {
+      if (typeof authority.reason !== "string" || authority.reason.trim().length === 0) {
+        throw invalidInput("authority_reason_required", "recovery finish application requires a reason");
+      }
+    } else {
+      const ctrl = authority.controller;
+      if (!ctrl || !this.controllerLeaseValidTx(ctrl) || ctrl.campaign_id !== campaignId) {
+        throw denied("lease_lost", "controller authority for finish application is not held");
+      }
+    }
+    if (authority.run && authority.run.campaign_id !== campaignId) {
+      throw denied("cross_campaign_ref", "finish application authority belongs to another campaign");
+    }
+  }
+
+  /**
+   * `allowLegacyPayload` is reserved for recoverPendingFinishesTx: a payload
+   * accepted before receipts existed has no fence/generation snapshot, so it
+   * may only be consumed by that one explicit legacy recovery path.
+   */
+  private applyAcceptedFinishTx(
+    campaignId: string,
+    runId: string,
+    allowLegacyPayload: boolean,
+  ): { applied: boolean; archived?: boolean; reason?: string } {
+    const run = this.store.db.prepare("SELECT * FROM task_runs WHERE id = ? AND campaign_id = ?").get(runId, campaignId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!run) return { applied: false, reason: "run_not_found" };
+    if (String(run.state) === "finished") return { applied: false, reason: "already_finished" };
+    const acceptance = this.finishAcceptanceOf(run);
+    if (acceptance.kind === "corrupt") {
+      // Fail closed: a corrupt receipt never degrades into a legacy payload.
+      this.recordFinishAcceptanceRejection(campaignId, runId, `receipt_corrupt:${acceptance.error}`);
+      return { applied: false, reason: "finish_receipt_corrupt" };
+    }
+    if (!run.finish_payload_json) return { applied: false, reason: "no_finish_payload" };
+    if (acceptance.kind === "none") {
+      if (!allowLegacyPayload) return { applied: false, reason: "legacy_payload_requires_legacy_recovery" };
+      return this.applyFinishTx(campaignId, run, this.outcomeFromFinishPayload(run, String(run.finish_payload_json)), {
+        fence: Number(run.fence),
+        allowedStates: ["claimed", "running", "lease_expired"],
+        authority: { source: "recovery", producer: `legacy:${runId}`, reason: "legacy_finish_payload_recovered" },
+      });
+    }
+    const receipt = acceptance.receipt;
+    // Never re-derive identity: the receipt's fence/generation/owner are what
+    // was proven when the finish was received.
+    if (Number(receipt.fence) !== Number(run.fence)) {
+      this.recordFinishAcceptanceRejection(campaignId, runId, "receipt_fence_mismatch");
+      return { applied: false, reason: "receipt_fence_mismatch" };
+    }
+    if (
+      receipt.controller_generation != null &&
+      run.controller_generation != null &&
+      Number(receipt.controller_generation) !== Number(run.controller_generation)
+    ) {
+      this.recordFinishAcceptanceRejection(campaignId, runId, "receipt_generation_mismatch");
+      return { applied: false, reason: "receipt_generation_mismatch" };
+    }
+    if (receipt.owner && run.lease_owner && receipt.owner !== String(run.lease_owner)) {
+      this.recordFinishAcceptanceRejection(campaignId, runId, "receipt_owner_mismatch");
+      return { applied: false, reason: "receipt_owner_mismatch" };
+    }
+    const storedPayload = fromJson<FinishPayload>(
+      String(run.finish_payload_json),
+      null as unknown as FinishPayload,
+    ) as FinishPayload | null;
+    const storedHash = storedPayload ? hashJson(canonicalizeFinishPayload(storedPayload)) : "";
+    if (!storedPayload || storedHash !== receipt.payload_hash) {
+      this.recordFinishAcceptanceRejection(campaignId, runId, "receipt_payload_hash_mismatch");
+      return { applied: false, reason: "receipt_payload_hash_mismatch" };
+    }
+    return this.applyFinishTx(campaignId, run, this.outcomeFromFinishPayload(run, String(run.finish_payload_json)), {
+      fence: Number(receipt.fence),
+      allowedStates: ["claimed", "running", "lease_expired"],
+      authority: { source: "recovery", producer: `finish:${runId}`, reason: "finish_receipt_apply" },
+    });
+  }
+
+  /**
+   * A receipt whose recorded identity no longer matches the run row is a data
+   * integrity fault, not a retryable race: record it once and leave the row
+   * alone (the immutable fence/generation are never rewritten to fit).
+   */
+  private recordFinishAcceptanceRejection(campaignId: string, runId: string, reason: string): void {
+    const seen = this.store.db
+      .prepare("SELECT 1 FROM events WHERE campaign_id = ? AND type = 'run.finish_acceptance_rejected' AND entity_id = ?")
+      .get(campaignId, runId);
+    if (seen) return;
+    this.appendEvent(
+      campaignId,
+      "run.finish_acceptance_rejected",
+      { run_id: runId, reason },
+      { kind: "controller", id: "recovery" },
+      runId,
+    );
+  }
+
+  /** Parsed formal receipt state; corrupt receipts fail closed, never legacy. */
+  private finishAcceptanceOf(run: Record<string, unknown>): FinishAcceptanceState {
+    if (!run.finish_acceptance_json) return { kind: "none" };
+    try {
+      const parsed = JSON.parse(String(run.finish_acceptance_json)) as Partial<FinishAcceptance> | null;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return { kind: "corrupt", error: "receipt_not_object" };
+      }
+      if (typeof parsed.fence !== "number" || !Number.isSafeInteger(parsed.fence)) {
+        return { kind: "corrupt", error: "receipt_fence_invalid" };
+      }
+      if (typeof parsed.payload_hash !== "string" || parsed.payload_hash.length === 0) {
+        return { kind: "corrupt", error: "receipt_payload_hash_missing" };
+      }
+      if (typeof parsed.submission_id !== "string") {
+        return { kind: "corrupt", error: "receipt_submission_missing" };
+      }
+      return {
+        kind: "ok",
+        receipt: {
+          submission_id: parsed.submission_id,
+          owner: String(parsed.owner ?? ""),
+          controller_generation: parsed.controller_generation == null ? null : Number(parsed.controller_generation),
+          fence: Number(parsed.fence),
+          payload_hash: parsed.payload_hash,
+          accepted_seq: Number(parsed.accepted_seq ?? 0),
+          accepted_at: String(parsed.accepted_at ?? ""),
+          source: parsed.source === "finalizer" ? "finalizer" : "primary",
+        },
+      };
+    } catch (err) {
+      return { kind: "corrupt", error: err instanceof Error ? err.message : "receipt_unparseable" };
+    }
+  }
+
+  /**
+   * Is there a later run for the same unit of work? A later step run (any
+   * state, checked by insertion order) or a live run means the old finish may
+   * only be archived. A later decide run fences an old decide conclusion the
+   * same way.
+   */
+  private hasSuccessorRunTx(campaignId: string, run: Record<string, unknown>): boolean {
+    const runId = String(run.id);
+    if (run.mode === "decide") {
+      const row = this.store.db
         .prepare(
-          `UPDATE task_runs SET state = 'finished', end_reason = ?, outcome_json = ?, updated_at = ?
-           WHERE id = ? AND campaign_id = ? AND fence = ? AND state IN ('claimed', 'running')`,
+          `SELECT 1 FROM task_runs
+           WHERE campaign_id = ? AND mode = 'decide' AND id <> ?
+             AND rowid > (SELECT rowid FROM task_runs WHERE id = ?)
+           LIMIT 1`,
         )
-        .run(appliedOutcome.reason, asJson(appliedOutcome), now, runId, campaignId, Number(run.fence));
-      if (Number(cas.changes) === 0) return { applied: false };
-      if (run.mode === "decide") {
-        this.store.db.prepare("UPDATE campaigns SET decide_lock_owner = NULL, updated_at = ? WHERE id = ?").run(now, campaignId);
-      } else {
+        .get(campaignId, runId, runId);
+      return Boolean(row);
+    }
+    const stepId = run.step_id ? String(run.step_id) : null;
+    if (!stepId) return false;
+    const row = this.store.db
+      .prepare(
+        `SELECT 1 FROM task_runs
+         WHERE campaign_id = ? AND step_id = ? AND id <> ?
+           AND (state IN ('claimed','running') OR rowid > (SELECT rowid FROM task_runs WHERE id = ?))
+         LIMIT 1`,
+      )
+      .get(campaignId, stepId, runId, runId);
+    return Boolean(row);
+  }
+
+  /**
+   * The one place a run becomes `finished` and the outcome is projected. The
+   * CAS is fenced by the immutable run fence; allowed states differ by caller
+   * (worker/system: live only; accepted receipt: also lease_expired).
+   */
+  private applyFinishTx(
+    campaignId: string,
+    run: Record<string, unknown>,
+    outcome: TaskOutcome,
+    opts: { fence: number; allowedStates: string[]; authority: WriteAuthority },
+  ): { applied: boolean; archived?: boolean } {
+    const runId = String(run.id);
+    const now = nowIso();
+    const states = opts.allowedStates.map(() => "?").join(", ");
+    const cas = this.store.db
+      .prepare(
+        `UPDATE task_runs SET state = 'finished', end_reason = ?, outcome_json = ?, updated_at = ?
+         WHERE id = ? AND campaign_id = ? AND fence = ? AND state IN (${states})`,
+      )
+      .run(outcome.reason, asJson(outcome), now, runId, campaignId, opts.fence, ...opts.allowedStates);
+    if (Number(cas.changes) === 0) return { applied: false };
+    const successor = this.hasSuccessorRunTx(campaignId, run);
+    const stepId = run.mode === "execute" && run.step_id ? String(run.step_id) : null;
+    const step = stepId
+      ? (this.store.db.prepare("SELECT status, active_run_id, last_failure FROM steps WHERE id = ?").get(stepId) as {
+          status: StepStatus;
+          active_run_id: string | null;
+          last_failure: string | null;
+        })
+      : null;
+    // A step parked because unknown external effects may exist stays parked:
+    // the accepted finish is archived, never used to conclude an unknown
+    // effect. Only the takeover park (no unknown effect) may be repaired.
+    const conservativePark =
+      run.mode === "execute" && step != null && step.status === "deferred" && step.last_failure !== "controller_takeover";
+    const archivedOnly = successor || conservativePark;
+    if (archivedOnly) {
+      if (run.mode === "execute" && !successor) {
+        // Free the slot this run owns. Successor cases touch no campaign
+        // state at all, so the successor's slot/step stay exactly as they are.
         this.store.db
           .prepare(
             "UPDATE campaigns SET execute_lock_owner = NULL, execute_run_id = NULL, updated_at = ? WHERE id = ? AND (execute_run_id = ? OR execute_run_id IS NULL)",
           )
           .run(now, campaignId, runId);
-        const stepId = run.step_id as string | null;
-        if (stepId) {
-          const next = outcomeToStepStatus(appliedOutcome.reason);
-          const step = this.store.db.prepare("SELECT status, active_run_id FROM steps WHERE id = ?").get(stepId) as {
-            status: StepStatus;
-            active_run_id: string | null;
-          };
-          const owns = !step.active_run_id || String(step.active_run_id) === runId;
-          if (owns && (step.status === "running" || step.status === "leased")) {
-            transitionStep(step.status === "leased" ? "running" : "running", next);
-            const park =
-              next === "deferred" || next === "blocked"
-                ? asJson(appliedOutcome.reopen_rule ?? parkRuleForReason(appliedOutcome.reason))
-                : null;
-            const nextAction = appliedOutcome.reason === "deferred" || appliedOutcome.reason === "blocked"
-              ? this.nextActionFromOutcome(appliedOutcome)
+      }
+      this.appendEvent(
+        campaignId,
+        "run.finish_archived",
+        {
+          run_id: runId,
+          step_id: run.step_id ?? null,
+          outcome: outcome.reason,
+          reason: successor ? "successor_run" : "conservative_park",
+        },
+        { kind: "controller", id: "recovery" },
+        runId,
+      );
+      return { applied: true, archived: true };
+    }
+    if (run.mode === "decide") {
+      this.store.db.prepare("UPDATE campaigns SET decide_lock_owner = NULL, updated_at = ? WHERE id = ?").run(now, campaignId);
+    } else {
+      this.store.db
+        .prepare(
+          "UPDATE campaigns SET execute_lock_owner = NULL, execute_run_id = NULL, updated_at = ? WHERE id = ? AND (execute_run_id = ? OR execute_run_id IS NULL)",
+        )
+        .run(now, campaignId, runId);
+      if (stepId && step) {
+        const next = outcomeToStepStatus(outcome.reason);
+        const owns = !step.active_run_id || String(step.active_run_id) === runId;
+        let mayApply = false;
+        if (owns && (step.status === "running" || step.status === "leased")) {
+          // A claim race can leave a leased step; walk the legal edge first so
+          // the terminal transition is validated from running.
+          if (step.status === "leased") transitionStep("leased", "running");
+          transitionStep("running", next);
+          mayApply = true;
+        } else if (owns && step.status === "deferred" && step.last_failure === "controller_takeover") {
+          // Symmetric repair of the takeover sweep: revoke moved the step
+          // running -> deferred with a direct write, so recovery may move it
+          // back to running before the normal terminal transition applies.
+          const repaired = this.store.db
+            .prepare(
+              "UPDATE steps SET status = 'running' WHERE id = ? AND status = 'deferred' AND last_failure = 'controller_takeover' AND (active_run_id = ? OR active_run_id IS NULL)",
+            )
+            .run(stepId, runId);
+          if (Number(repaired.changes) > 0) {
+            transitionStep("running", next);
+            mayApply = true;
+          }
+        }
+        if (mayApply) {
+          const park =
+            next === "deferred" || next === "blocked"
+              ? asJson(outcome.reopen_rule ?? parkRuleForReason(outcome.reason))
               : null;
-            this.store.db
-              .prepare(
-                `UPDATE steps SET status = ?, blocked_reason = ?, last_failure = ?,
-                  reopen_rule_json = COALESCE(?, reopen_rule_json),
-                  next_action = COALESCE(?, next_action),
-                  active_run_id = NULL,
-                  ready_since = CASE WHEN ? = 'ready' THEN ? ELSE ready_since END,
-                  revision = revision + 1 WHERE id = ? AND (active_run_id = ? OR active_run_id IS NULL)`,
-              )
-              .run(
-                next,
-                appliedOutcome.blocked_on,
-                appliedOutcome.summary,
-                park,
-                nextAction,
-                next,
-                now,
-                stepId,
-                runId,
-              );
-            if (nextAction) {
-              this.saveCheckpoint({
-                campaign_id: campaignId,
-                run_id: runId,
-                note: nextAction,
-                next: nextAction,
-                payload: { step_id: stepId, source: "finish_next_action" },
-              });
-            }
-            if (next === "ready") {
-              this.appendEvent(campaignId, "step.ready", { step_id: stepId }, { kind: "controller", id: "scheduler" }, stepId);
-            }
+          const nextAction = outcome.reason === "deferred" || outcome.reason === "blocked"
+            ? this.nextActionFromOutcome(outcome)
+            : null;
+          this.store.db
+            .prepare(
+              `UPDATE steps SET status = ?, blocked_reason = ?, last_failure = ?,
+                reopen_rule_json = COALESCE(?, reopen_rule_json),
+                next_action = COALESCE(?, next_action),
+                active_run_id = NULL,
+                ready_since = CASE WHEN ? = 'ready' THEN ? ELSE ready_since END,
+                revision = revision + 1 WHERE id = ? AND status IN ('leased','running') AND (active_run_id = ? OR active_run_id IS NULL)`,
+            )
+            .run(
+              next,
+              outcome.blocked_on,
+              outcome.summary,
+              park,
+              nextAction,
+              next,
+              now,
+              stepId,
+              runId,
+            );
+          if (nextAction) {
+            this.saveCheckpoint({
+              campaign_id: campaignId,
+              run_id: runId,
+              note: nextAction,
+              next: nextAction,
+              payload: { step_id: stepId, source: "finish_next_action" },
+              authority: opts.authority,
+            });
+          }
+          if (next === "ready") {
+            this.appendEvent(campaignId, "step.ready", { step_id: stepId }, { kind: "controller", id: "scheduler" }, stepId);
           }
         }
       }
-      this.appendEvent(campaignId, "run.finished", { run_id: runId, outcome: appliedOutcome }, { kind: "controller", id: "engine" }, runId);
-      if (run.mode !== "decide") {
-        this.markRequested(campaignId, this.getCampaign(campaignId).event_head);
-      }
-      this.projectExecuteOutcome(campaignId, run, appliedOutcome);
-      return { applied: true };
-    });
+    }
+    this.appendEvent(campaignId, "run.finished", { run_id: runId, outcome }, { kind: "controller", id: "engine" }, runId);
+    if (run.mode !== "decide") {
+      this.markRequested(campaignId, this.getCampaign(campaignId).event_head);
+    }
+    this.projectExecuteOutcome(campaignId, run, outcome);
+    return { applied: true, archived: false };
   }
 
   private nextActionFromOutcome(outcome: TaskOutcome): string | null {
@@ -2000,40 +2348,86 @@ export class StorageService {
     );
   }
 
-  markFinishRequested(campaignId: string, runId: string, fence: number): void {
-    const run = this.store.db.prepare("SELECT fence FROM task_runs WHERE id = ? AND campaign_id = ?").get(runId, campaignId) as
-      | { fence: number }
-      | undefined;
-    if (!run || run.fence !== fence) {
-      throw denied("stale_fence", "finish rejected due to stale fence");
-    }
-    this.store.db
-      .prepare("UPDATE task_runs SET finish_requested = 1, env_admission = 0, updated_at = ? WHERE id = ?")
-      .run(nowIso(), runId);
+  markFinishRequested(campaignId: string, runId: string, fence: number, authority?: WriteAuthority): void {
+    this.store.transaction(() => {
+      this.assertWriteAuthority(campaignId, authority, undefined, runId);
+      this.assertRun(campaignId, runId);
+      const run = this.store.db.prepare("SELECT fence, state, deadline_ms FROM task_runs WHERE id = ? AND campaign_id = ?").get(runId, campaignId) as
+        | { fence: number; state: string; deadline_ms: number }
+        | undefined;
+      if (!run || run.fence !== fence) {
+        throw denied("stale_fence", "finish rejected due to stale fence");
+      }
+      if (authority) {
+        // The authority was proven above; this repeats the run liveness gate so
+        // a finish request can never outlive the lease that justifies it.
+        if (run.state !== "claimed" && run.state !== "running") throw denied("lease_lost", `run is ${run.state}`);
+        if (Date.now() >= Number(run.deadline_ms)) throw denied("lease_lost", "run lease expired");
+      }
+      this.store.db
+        .prepare("UPDATE task_runs SET finish_requested = 1, env_admission = 0, updated_at = ? WHERE id = ?")
+        .run(nowIso(), runId);
+    });
   }
 
+  /**
+   * Phase 1 of finish handling: receive and durably record an accepted finish.
+   *
+   * Reception proves worker authority (run state, deadline, fence, controller
+   * generation and its live lock) and writes the acceptance receipt with the
+   * event sequence, owner/generation/fence and a canonical payload hash.
+   * Application is a separate phase (applyAcceptedFinish / finishRun), so a
+   * crash between the two never loses an accepted conclusion.
+   *
+   * Re-delivering the same canonical payload is a duplicate no matter how often
+   * the lease was renewed (the hash never covers lease metadata); different
+   * content for the same run is a submission_conflict.
+   */
   submitRunOutcome(args: SubmitRunOutcomeArgs): SubmitRunOutcomeResult {
     return this.store.transaction(() => {
       const run = this.store.db.prepare("SELECT * FROM task_runs WHERE id = ? AND campaign_id = ?").get(args.run_id, args.campaign_id) as
         | Record<string, unknown>
         | undefined;
       if (!run) throw invalidInput("run_not_found", "run not found");
-      if (Number(run.fence) !== args.fence) {
-        throw denied("stale_fence", "finish rejected due to stale fence");
+      // Identity and authority are proven for EVERY submission, replays
+      // included: a fenced-off or forged-fence worker must never get
+      // accepted:true just by resending a payload it once submitted.
+      if (args.authority) {
+        if (!isWorkerAuthority(args.authority)) {
+          throw denied("finish_authority", "finish submissions must come from the owning worker");
+        }
+        if (args.authority.run.run_id !== args.run_id || args.authority.run.campaign_id !== args.campaign_id) {
+          throw denied("authority_mismatch", "finish authority does not match the submitted run");
+        }
+        this.assertWorkerWrite(args.authority.run);
+        if (Number(args.authority.run.fence) !== args.fence) throw denied("stale_fence", "finish rejected due to stale fence");
+      } else {
+        // Legacy/system reception path (old callers, fault-injection children).
+        if (Number(run.fence) !== args.fence) {
+          throw denied("stale_fence", "finish rejected due to stale fence");
+        }
+        if (
+          args.controller_generation != null &&
+          (run.controller_generation == null || Number(run.controller_generation) !== args.controller_generation)
+        ) {
+          throw denied("lease_lost", "finish rejected: controller generation mismatch");
+        }
+        if (args.controller_generation != null) {
+          // The generation that owned this run must still hold the lock: a finish
+          // from a superseded controller is archival material, not a conclusion.
+          const lock = this.store.db
+            .prepare("SELECT 1 FROM controller_locks WHERE campaign_id = ? AND generation = ? AND lease_until > ?")
+            .get(args.campaign_id, args.controller_generation, Date.now());
+          if (!lock) throw denied("lease_lost", "finish rejected: controller generation superseded");
+        }
       }
-      if (
-        args.controller_generation != null &&
-        (run.controller_generation == null || Number(run.controller_generation) !== args.controller_generation)
-      ) {
-        throw denied("lease_lost", "finish rejected: controller generation mismatch");
+      if (String(run.state) !== "running" && String(run.state) !== "claimed") {
+        return { accepted: false, duplicate: false, conflict: false, outcome: null, error: "run_not_running" };
       }
-      if (args.controller_generation != null) {
-        // The generation that owned this run must still hold the lock: a finish
-        // from a superseded controller is archival material, not a conclusion.
-        const lock = this.store.db
-          .prepare("SELECT 1 FROM controller_locks WHERE campaign_id = ? AND generation = ? AND lease_until > ?")
-          .get(args.campaign_id, args.controller_generation, Date.now());
-        if (!lock) throw denied("lease_lost", "finish rejected: controller generation superseded");
+      if (Date.now() >= Number(run.deadline_ms)) {
+        // Reception needs a live lease. The finish is not recorded; the worker
+        // settles as a framework stop and recovery reclaims the run.
+        throw denied("lease_lost", "finish rejected: run lease expired");
       }
       const parsed = parseFinishInput(args.payload);
       if (!parsed.ok) {
@@ -2064,24 +2458,32 @@ export class StorageService {
         parsed.value.verification_result = undefined;
         parsed.value.coverage_result = undefined;
       }
-      const evidenceErr = this.validateFinishEvidence(args.campaign_id, args.run_id, parsed.value);
-      if (evidenceErr) {
-        this.appendEvent(
-          args.campaign_id,
-          "run.finish_validation_error",
-          { run_id: args.run_id, error: evidenceErr, submission_id: args.submission_id },
-          { kind: "worker", id: args.run_id },
-          args.run_id,
-          args.submission_id,
-        );
-        return { accepted: false, duplicate: false, conflict: false, outcome: null, error: evidenceErr };
+      const payloadHash = hashJson(canonicalizeFinishPayload(parsed.value));
+      const acceptance = this.finishAcceptanceOf(run);
+      if (acceptance.kind === "corrupt") {
+        // Fail closed: never replay or degrade a corrupt receipt to legacy.
+        this.recordFinishAcceptanceRejection(args.campaign_id, args.run_id, `receipt_corrupt:${acceptance.error}`);
+        return { accepted: false, duplicate: false, conflict: false, outcome: null, error: "finish_receipt_corrupt" };
       }
-      const stored = run.finish_payload_json ? (fromJson<FinishPayload>(String(run.finish_payload_json), null as unknown as FinishPayload) as FinishPayload | null) : null;
-      if (stored) {
-        const same = canonicalizeFinishPayload(stored) === canonicalizeFinishPayload(parsed.value);
+      const storedPayloadJson = run.finish_payload_json ? String(run.finish_payload_json) : "";
+      if (acceptance.kind === "ok" || storedPayloadJson) {
+        // An already-received finish is replayed from the store, never
+        // re-validated against the caller's current lease (a renewal between
+        // deliveries must stay a duplicate, not a conflict).
+        const storedPayload = storedPayloadJson
+          ? (fromJson<FinishPayload>(storedPayloadJson, null as unknown as FinishPayload) as FinishPayload | null)
+          : null;
+        const same =
+          acceptance.kind === "ok"
+            ? acceptance.receipt.payload_hash === payloadHash
+            : storedPayload != null && canonicalizeFinishPayload(storedPayload) === canonicalizeFinishPayload(parsed.value);
         if (same) {
-          const outcome = this.outcomeFromFinishPayload(run, String(run.finish_payload_json));
-          return { accepted: true, duplicate: true, conflict: false, outcome };
+          return {
+            accepted: true,
+            duplicate: true,
+            conflict: false,
+            outcome: this.outcomeFromFinishPayload(run, storedPayloadJson),
+          };
         }
         this.appendEvent(
           args.campaign_id,
@@ -2095,12 +2497,21 @@ export class StorageService {
           accepted: false,
           duplicate: false,
           conflict: true,
-          outcome: this.outcomeFromFinishPayload(run, String(run.finish_payload_json)),
+          outcome: storedPayloadJson ? this.outcomeFromFinishPayload(run, storedPayloadJson) : null,
           error: "finish_conflict",
         };
       }
-      if (String(run.state) !== "running" && String(run.state) !== "claimed") {
-        return { accepted: false, duplicate: false, conflict: false, outcome: null, error: "run_not_running" };
+      const evidenceErr = this.validateFinishEvidence(args.campaign_id, args.run_id, parsed.value);
+      if (evidenceErr) {
+        this.appendEvent(
+          args.campaign_id,
+          "run.finish_validation_error",
+          { run_id: args.run_id, error: evidenceErr, submission_id: args.submission_id },
+          { kind: "worker", id: args.run_id },
+          args.run_id,
+          args.submission_id,
+        );
+        return { accepted: false, duplicate: false, conflict: false, outcome: null, error: evidenceErr };
       }
       const payload: FinishPayload = {
         ...parsed.value,
@@ -2111,12 +2522,7 @@ export class StorageService {
         source: args.source,
       };
       const now = nowIso();
-      this.store.db
-        .prepare(
-          "UPDATE task_runs SET finish_requested = 1, env_admission = 0, finish_submission_id = ?, finish_payload_json = ?, finish_submitted_at = ?, updated_at = ? WHERE id = ?",
-        )
-        .run(args.submission_id, asJson(payload), now, now, args.run_id);
-      this.appendEvent(
+      const seq = this.appendEvent(
         args.campaign_id,
         "run.finish_submitted",
         {
@@ -2130,6 +2536,21 @@ export class StorageService {
         args.run_id,
         args.submission_id,
       );
+      const receipt: FinishAcceptance = {
+        submission_id: args.submission_id,
+        owner: String(run.lease_owner ?? args.authority?.producer ?? ""),
+        controller_generation: run.controller_generation == null ? null : Number(run.controller_generation),
+        fence: Number(run.fence),
+        payload_hash: payloadHash,
+        accepted_seq: seq,
+        accepted_at: now,
+        source: args.source,
+      };
+      this.store.db
+        .prepare(
+          "UPDATE task_runs SET finish_requested = 1, env_admission = 0, finish_submission_id = ?, finish_payload_json = ?, finish_submitted_at = ?, finish_acceptance_json = ?, updated_at = ? WHERE id = ?",
+        )
+        .run(args.submission_id, asJson(payload), now, asJson(receipt), now, args.run_id);
       if (parsed.usedLegacyReason) {
         this.appendEvent(
           args.campaign_id,
@@ -2150,40 +2571,65 @@ export class StorageService {
     trigger: PrimaryStopTrigger,
     stepId: string | null,
     lastError: string | null = null,
+    authority?: WriteAuthority,
   ): void {
-    this.store.db
-      .prepare("UPDATE task_runs SET primary_stop_trigger = ?, last_error = COALESCE(?, last_error), updated_at = ? WHERE id = ?")
-      .run(trigger, lastError, nowIso(), runId);
-    this.appendEvent(
-      campaignId,
-      "run.primary_stopped",
-      { run_id: runId, step_id: stepId, trigger, last_error: lastError },
-      { kind: "worker", id: runId },
-      runId,
-    );
+    this.store.transaction(() => {
+      this.assertWriteAuthority(campaignId, authority, undefined, runId);
+      this.assertRun(campaignId, runId);
+      this.store.db
+        .prepare("UPDATE task_runs SET primary_stop_trigger = ?, last_error = COALESCE(?, last_error), updated_at = ? WHERE id = ?")
+        .run(trigger, lastError, nowIso(), runId);
+      this.appendEvent(
+        campaignId,
+        "run.primary_stopped",
+        { run_id: runId, step_id: stepId, trigger, last_error: lastError },
+        { kind: "worker", id: runId },
+        runId,
+      );
+    });
   }
 
-  beginFinalization(campaignId: string, runId: string, trigger: PrimaryStopTrigger, stepId: string | null): void {
-    this.store.db
-      .prepare("UPDATE task_runs SET finalize_attempted = 1, primary_stop_trigger = ?, updated_at = ? WHERE id = ?")
-      .run(trigger, nowIso(), runId);
-    this.appendEvent(
-      campaignId,
-      "run.finalization_started",
-      { run_id: runId, step_id: stepId, trigger },
-      { kind: "controller", id: "engine" },
-      runId,
-    );
+  beginFinalization(
+    campaignId: string,
+    runId: string,
+    trigger: PrimaryStopTrigger,
+    stepId: string | null,
+    authority?: WriteAuthority,
+  ): void {
+    this.store.transaction(() => {
+      this.assertWriteAuthority(campaignId, authority, undefined, runId);
+      this.assertRun(campaignId, runId);
+      this.store.db
+        .prepare("UPDATE task_runs SET finalize_attempted = 1, primary_stop_trigger = ?, updated_at = ? WHERE id = ?")
+        .run(trigger, nowIso(), runId);
+      this.appendEvent(
+        campaignId,
+        "run.finalization_started",
+        { run_id: runId, step_id: stepId, trigger },
+        { kind: "controller", id: "engine" },
+        runId,
+      );
+    });
   }
 
-  markFinalizationFailed(campaignId: string, runId: string, error: string, stepId: string | null): void {
-    this.appendEvent(
-      campaignId,
-      "run.finalization_failed",
-      { run_id: runId, step_id: stepId, error },
-      { kind: "controller", id: "engine" },
-      runId,
-    );
+  markFinalizationFailed(
+    campaignId: string,
+    runId: string,
+    error: string,
+    stepId: string | null,
+    authority?: WriteAuthority,
+  ): void {
+    this.store.transaction(() => {
+      this.assertWriteAuthority(campaignId, authority, undefined, runId);
+      this.assertRun(campaignId, runId);
+      this.appendEvent(
+        campaignId,
+        "run.finalization_failed",
+        { run_id: runId, step_id: stepId, error },
+        { kind: "controller", id: "engine" },
+        runId,
+      );
+    });
   }
 
   evidenceExists(campaignId: string, id: string): { ok: boolean; error?: string } {
@@ -2324,10 +2770,19 @@ export class StorageService {
     this.store.db.prepare("UPDATE task_runs SET context_manifest_json = ?, updated_at = ? WHERE id = ?").run(asJson(manifest), nowIso(), runId);
   }
 
-  saveCheckpoint(args: { campaign_id: string; run_id: string; note: string; next?: string; payload?: unknown; lease?: RunLease }): { id: string } {
+  saveCheckpoint(args: {
+    campaign_id: string;
+    run_id: string;
+    note: string;
+    next?: string;
+    payload?: unknown;
+    lease?: RunLease;
+    authority?: WriteAuthority;
+  }): { id: string } {
     const id = newId("ckpt");
     this.store.transaction(() => {
-      if (args.lease) this.assertWorkerWrite(args.lease);
+      this.assertWriteAuthority(args.campaign_id, args.authority, args.lease, args.run_id);
+      this.assertRun(args.campaign_id, args.run_id);
       this.store.db
         .prepare(
           "INSERT INTO checkpoints(id, campaign_id, run_id, note, next, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -2668,10 +3123,13 @@ export class StorageService {
     this.appendEvent(campaignId, "coverage.updated", { obligation, patch }, { kind: "controller", id: "engine" }, row.id);
   }
 
-  saveWorld(campaignId: string, world: unknown): void {
-    this.store.db
-      .prepare("INSERT INTO world_state(campaign_id, json) VALUES (?, ?) ON CONFLICT(campaign_id) DO UPDATE SET json = excluded.json")
-      .run(campaignId, asJson(world));
+  saveWorld(campaignId: string, world: unknown, authority?: WriteAuthority, lease?: RunLease): void {
+    this.store.transaction(() => {
+      this.assertWriteAuthority(campaignId, authority, lease);
+      this.store.db
+        .prepare("INSERT INTO world_state(campaign_id, json) VALUES (?, ?) ON CONFLICT(campaign_id) DO UPDATE SET json = excluded.json")
+        .run(campaignId, asJson(world));
+    });
   }
 
   getWorld<T>(campaignId: string, fallback: T): T {
@@ -2742,7 +3200,14 @@ export class StorageService {
     return seq;
   }
 
-  private applyOneOp(campaignId: string, runId: string, submissionId: string, op: ProposalOp, ids: Record<string, string>): number {
+  private applyOneOp(
+    campaignId: string,
+    runId: string,
+    submissionId: string,
+    op: ProposalOp,
+    ids: Record<string, string>,
+    authority: WriteAuthority,
+  ): number {
     const camp = this.getCampaign(campaignId);
     const root = this.store.db.prepare("SELECT id FROM goals WHERE campaign_id = ? AND is_root = 1").get(campaignId) as { id: string };
     switch (op.op) {
@@ -2781,6 +3246,7 @@ export class StorageService {
           branch_id: step.branchId,
           input_refs: step.inputRefs,
           request_review: false,
+          authority,
         });
         Object.assign(ids, result.canonical_ids);
         return result.seq;
@@ -2848,6 +3314,7 @@ export class StorageService {
           conditions: op.conditions,
           source_grade: "derived",
           request_review: false,
+          authority,
         }).seq;
       }
       case "request_verification": {
@@ -2882,6 +3349,7 @@ export class StorageService {
           priority: 10,
           request_review: false,
           input_refs: [{ id: op.finding_or_fact_id, revision }],
+          authority,
         });
         Object.assign(ids, result.canonical_ids);
         return result.seq;
@@ -2942,15 +3410,84 @@ export class StorageService {
   }
 
   /**
+   * Resolve the provenance of one business-state write.
+   *
+   * Production worker paths pass an explicit worker authority (or, for legacy
+   * call sites, the lease it is derived from); control-plane/recovery paths
+   * pass `controller`/`recovery`/`archival`; bare calls are the trusted system
+   * seeding path used by tests and CLI-level setup. There is no way to present
+   * a *worker* write without proving its run, so an omitted authority cannot
+   * smuggle a stale worker into production: the production callers all pass
+   * one (see PiWorkerFactory, ToolGateway, Engine).
+   */
+  private assertWriteAuthority(campaignId: string, authority?: WriteAuthority, lease?: RunLease, runId?: string): void {
+    if (authority) {
+      if (isWorkerAuthority(authority)) {
+        if (authority.run.campaign_id !== campaignId) {
+          throw denied("cross_campaign_ref", "worker authority belongs to another campaign");
+        }
+        if (runId && authority.run.run_id !== runId) {
+          throw denied("authority_mismatch", "worker authority does not match the write's run");
+        }
+        if (authority.controller && authority.controller.campaign_id !== campaignId) {
+          throw denied("cross_campaign_ref", "controller authority belongs to another campaign");
+        }
+        if (
+          authority.controller &&
+          (authority.controller.owner !== authority.run.lease_owner ||
+            authority.controller.generation !== authority.run.controller_generation)
+        ) {
+          throw denied("authority_mismatch", "controller authority does not match the worker lease");
+        }
+        this.assertWorkerWrite(authority.run);
+        return;
+      }
+      if (authority.source === "controller") {
+        if (authority.controller.campaign_id !== campaignId) {
+          throw denied("cross_campaign_ref", "controller authority belongs to another campaign");
+        }
+        if (!this.controllerLeaseValidTx(authority.controller)) {
+          throw denied("lease_lost", "controller lease is not held");
+        }
+        if (authority.run && authority.run.campaign_id !== campaignId) {
+          throw denied("cross_campaign_ref", "run authority belongs to another campaign");
+        }
+        return;
+      }
+      // recovery / archival / system: trusted actors, but never anonymous.
+      if (typeof authority.reason !== "string" || authority.reason.trim().length === 0) {
+        throw invalidInput("authority_reason_required", `${authority.source} writes require a reason`);
+      }
+      if (authority.run && authority.run.campaign_id !== campaignId) {
+        throw denied("cross_campaign_ref", "run authority belongs to another campaign");
+      }
+      return;
+    }
+    if (lease) {
+      // Legacy call-site compatibility; same strict worker checks.
+      this.assertWorkerWrite(lease);
+      return;
+    }
+    // Trusted system path (seeding/control plane). Production worker code never
+    // lands here: every factory/tool-gateway write passes an authority.
+  }
+
+  /**
    * Worker-write fence (H03 §5.7): inside the write transaction, the run must
-   * still be live, the caller's fence must match, and — when the lease carries
-   * a controller generation — the run must belong to that generation and that
-   * generation must still hold the controller lock. A fenced-off worker cannot
-   * write new business state; its already-persisted results stay archived.
+   * still be live, the caller's fence must match, and the run must carry the
+   * controller generation that claimed it — a NULL generation is never a valid
+   * worker (pre-v6 rows cannot write). That generation must still hold the
+   * live controller lock, and the real database deadline (not the snapshot)
+   * must not have lapsed. A fenced-off worker cannot write new business state;
+   * its already-persisted results stay archived.
    */
   private assertWorkerWrite(lease: RunLease): void {
+    if (lease.controller_generation == null || !Number.isSafeInteger(lease.controller_generation)) {
+      throw denied("lease_lost", "worker lease has no controller generation");
+    }
+    if (!lease.lease_owner) throw denied("lease_lost", "worker lease has no controller owner");
     const run = this.store.db
-      .prepare("SELECT campaign_id, state, fence, controller_generation, deadline_ms FROM task_runs WHERE id = ?")
+      .prepare("SELECT campaign_id, state, fence, controller_generation, lease_owner, deadline_ms FROM task_runs WHERE id = ?")
       .get(lease.run_id) as Record<string, unknown> | undefined;
     if (!run) throw denied("lease_lost", "run not found");
     if (String(run.campaign_id) !== lease.campaign_id) throw denied("cross_campaign_ref", "run belongs to another campaign");
@@ -2959,15 +3496,17 @@ export class StorageService {
     // A run whose real lease lapsed cannot write, even before periodic
     // recovery marks it (deadline <= now is expired).
     if (Date.now() >= Number(run.deadline_ms)) throw denied("lease_lost", "run lease expired");
-    if (lease.controller_generation != null) {
-      if (run.controller_generation == null || Number(run.controller_generation) !== lease.controller_generation) {
-        throw denied("lease_lost", "run controller generation mismatch");
-      }
-      const lock = this.store.db
-        .prepare("SELECT 1 FROM controller_locks WHERE campaign_id = ? AND owner = ? AND generation = ? AND lease_until > ?")
-        .get(lease.campaign_id, lease.lease_owner, lease.controller_generation, Date.now());
-      if (!lock) throw denied("lease_lost", "controller generation superseded");
+    if (run.controller_generation == null) throw denied("lease_lost", "run has no controller generation");
+    if (Number(run.controller_generation) !== lease.controller_generation) {
+      throw denied("lease_lost", "run controller generation mismatch");
     }
+    if (String(run.lease_owner ?? "") !== lease.lease_owner) {
+      throw denied("lease_lost", "run lease owner mismatch");
+    }
+    const lock = this.store.db
+      .prepare("SELECT 1 FROM controller_locks WHERE campaign_id = ? AND owner = ? AND generation = ? AND lease_until > ?")
+      .get(lease.campaign_id, lease.lease_owner, lease.controller_generation, Date.now());
+    if (!lock) throw denied("lease_lost", "controller generation superseded");
   }
 
   private refsExist(campaignId: string, ids: string[]): boolean {
