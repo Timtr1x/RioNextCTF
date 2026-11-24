@@ -179,9 +179,12 @@ export class DispatchGate {
       if (Date.now() >= Number(run.deadline_ms)) {
         return { ok: false as const, reason: "lease_expired", invocation_id: "none" };
       }
-      if (run.controller_generation != null) {
-        // L09: the controller generation that claimed this run must still hold
-        // the lock; a taken-over or lapsed controller fences off its runs.
+      // L09: a claimed controller generation must exist and still hold the
+      // lock. Pre-v6 NULL generations never inherit current send authority.
+      if (run.controller_generation == null) {
+        return { ok: false as const, reason: "controller_lost", invocation_id: "none" };
+      }
+      {
         const lock = this.storage.store.db
           .prepare("SELECT 1 FROM controller_locks WHERE campaign_id = ? AND generation = ? AND lease_until > ?")
           .get(req.lease.campaign_id, Number(run.controller_generation), Date.now());

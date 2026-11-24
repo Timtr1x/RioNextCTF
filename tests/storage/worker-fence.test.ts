@@ -314,3 +314,22 @@ test("P1-02: a run whose DB lease lapsed cannot write or send, even before recov
   assert.equal(adapter.sendCount(), 0, "nothing was sent on an expired lease");
   e.close();
 });
+
+test("P2: a pre-v6 run without controller_generation cannot dispatch an env effect", () => {
+  const e = boot("wf-nullgen");
+  const id = "wf-nullgen";
+  seedStep(e, id, "wf-ng-fp");
+  const c1 = ctrlFor(e, id);
+  const claimed = e.storage.claimNextStep(id, c1, 1)!;
+  const lease = leaseOf(id, claimed, claimed.step_id);
+  // Simulate an upgraded pre-v6 row: the lease snapshot may carry a generation,
+  // but the authoritative run row has none and must not inherit send authority.
+  e.storage.store.db.prepare("UPDATE task_runs SET controller_generation = NULL WHERE id = ?").run(lease.run_id);
+  const adapter = new FileEffectAdapter(join(e.config.data_dir, "fx"));
+  const gate = new DispatchGate(e.storage, e.budget, new InvocationBook(e.storage), adapter);
+  const res = gate.dispatch({ lease, purpose: "fx", payload: { op: "touch" }, effect: "external_write", envTool: true });
+  assert.equal(res.status, "rejected");
+  assert.equal(res.reason, "controller_lost");
+  assert.equal(adapter.sendCount(), 0);
+  e.close();
+});

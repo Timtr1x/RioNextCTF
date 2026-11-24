@@ -208,7 +208,7 @@ export class ModelGateway {
       .get(this.lease.campaign_id, runOwner, Number(run.controller_generation), Date.now());
     if (!lock) return "controller_lost";
     // Fresh DB deadline, not the snapshot taken when the lease was created.
-    if (Date.now() > Number(run.deadline_ms)) return "lease_expired";
+    if (Date.now() >= Number(run.deadline_ms)) return "lease_expired";
     return null;
   }
 
