@@ -127,6 +127,10 @@ Inspect:
 
   rionext facts|steps|findings|events|operations|report [id]
   rionext observations|invocations|coverage|goals|artifacts [id]
+  rionext audit [id] [--json]   read-only legacy lifecycle/budget audit
+       Never edits the ledger. Reports conflicting settle/reconcile history,
+       negative/desynchronized buckets, operation/lock contradictions,
+       legacy_review and recorded_only limits. Adjudicate with reconcile.
 
 Provider (keys never printed; see rionext ? provider):
 

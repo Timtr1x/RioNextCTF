@@ -139,6 +139,48 @@ OpenCode Go（`opencode.ai`）请求会自动带 `x-opencode-session`（战役�
 - 历史冲突已含终态 entry 且对应桶已耗尽时，裁决只记录 actor/basis/actual 和冲突快照（`account_effect=recorded_only`），不二次动账；原 `settle:`/`reconcile:` entry 保留。
 - Web 同一接口：`POST /api/campaigns/:id/reconcile` 接收 `verdict`、`note`、`basis`、`actual_calls`、`actual_tokens`、`actual_cost_micro`。只有裁决真正提交成功时响应 `adjudicated:true`；被拒绝或保持 legacy 时返回具体 `budget_action` 错误。
 
+## 旧账审计（只读）
+
+先看账，再决定是否裁决。`audit` 默认只报告，不改账，也不自动修 legacy_review：
+
+```
+.\rionext.cmd audit <id>
+.\rionext.cmd audit <id> --json
+```
+
+输出是同一份结构化报告：`campaign_id`、`schema_version`、`read_only:true`、`read_only_scope`、`summary`（含 `finish_requested_without_receipt_count` / `finish_submitted_without_receipt_count`）、`budget.resources`（total/free/reserved/liability/spent/overrun、负数、守恒、unmetered 残留桶）、`budget.aggregate`（确定差额与 legacy 歧义差额分开）、`invocations`、`issues` 和 `limitations`。`ok` 只表示没有 error 级发现；脚本应同时检查 `summary` 和 `issues[].code`。
+
+审计覆盖：
+
+- 同一 invocation 的 reserve/liability/settle/reconcile 记录是否互相冲突（例如 `settle:` 与 `reconcile:` 同时存在）。
+- invocation state、stored/derived `budget_phase`、`operations`、`resource_locks` 是否矛盾。
+- `total/free/reserved/liability/spent/overrun` 是否有负数；有上限的资源必须满足 `free + reserved + liability + spent = total + overrun`；unmetered 资源检查残留的 reserved/liability 桶。
+- 逐调用未决预留/责任之和是否等于 `budget_accounts` 的 reserved/liability。legacy_review 的桶位置无法从旧记录证明，报告把可由 legacy 解释的部分放在 `ambiguous_delta_*`/`ambiguous_delta_total`（`budget_aggregate_ambiguous`），只有无法解释的部分才落在 `certain_delta_*`/`certain_delta_total` 并报 `budget_aggregate_mismatch`。
+- 缺来源的旧 ledger entry（无 `details_json`/`source`）；finish 的 requested/submitted 状态与缺失 acceptance receipt；缺 pre-send `execution_handle` 的旧工具调用/容器操作。活跃的 pure/read/workspace 本地工具没有 handle 只报 info，不当作外部执行身份缺失。
+- `legacy_review` 未决项、缺失或损坏的 review marker、已裁决但 `account_effect=recorded_only` 的记录。
+
+只读边界：
+
+- CLI 用 SQLite `readOnly:true` 打开数据库，不构造 Engine，不跑迁移，不写 budget/account/invocation/operation/lock/run/event 任何业务表。这里的“只读”是业务表保证，不是物理零写：SQLite 仍可能创建/更新 WAL 的 `-wal`/`-shm` 侧文件，所以数据目录需要可写；只读介质请用离线副本。
+- 空库、损坏库、非 RioNext 库会返回 `audit_database_unreadable`；不存在的库返回 `audit_database_missing`，并提示检查 `--data-dir` 或改用离线副本。
+- 数据库还是 v6 时也能审计：报告把缺的 v7 列当作默认值，按旧 ledger key 推导 phase，并给出 `schema_legacy_read_only`。需要正式迁移时再跑任意会打开库的现有命令。
+- `audit` 不查询 Docker/provider，也不把缺证据当成“未发送”；外部效果仍可能不可知。
+
+后处理限制（报告里固定列出）：
+
+- `legacy_review` 只能通过 `reconcile --verdict ... --basis ...` 的受审计路径退出；`audit` 不会把它改成 settled/reconciled。
+- review marker 的 `resolved_phase`、`source`、`account_effect`、`actor`、`basis` 任一缺失或损坏时报 `review_marker_invalid`，不会 fallback 成 reconciled，也不会遮住底层冲突。
+- `recorded_only` 表示裁决只记录了 actor/basis/actual，没有移动任何 ledger 桶；历史终态 entry 可能已经消耗过预算，不能把 `spent` 当作实际用量的证明。
+- 容器身份：数据库保存的是 pre-send `execution_handle`，不是 Docker `container_id`；容器 ID 证据在 `.rionext-ops/<id>.*.json` 执行记录里。
+- `markFinishRequested` 只是请求，不是 accepted finish；已提交但没有 `finish_acceptance_json` 的 finish 只能作为 legacy 证据，审计不会重建。
+- legacy_review 的桶位置是歧义的；`ambiguous_delta_*` 不是确定差额。
+
+## 故障演练与回滚演练
+
+- 事务故障回归：`tests/gateway/transaction-fault-drill.test.ts` 用测试私有 SQLite trigger 在 CAS 之后、预算写入或锁释放时强制失败，断言 invocation/account/entries/locks/events 整体回滚；关闭并重新打开 Engine 后状态仍是失败前状态，再去掉 trigger 用生产裁决路径重试只结算一次。trigger 只在测试临时库创建，模型参数、普通 HTTP 和生产 env 都不能激活它。
+- 回滚演练：`tests/storage/rollback-drill.test.ts` 覆盖 v6→v7 升级后 `--workers 1`（关闭并行）仍走 C12–C13 的单次结算、legacy 冲突仍停在 legacy_review、新建库与升级库列形状一致；并从 git 取出最后一个 v6 的 `Store` 源码，执行其真实迁移守卫，证明旧版代码会报 `schema_too_new` 且不写业务数据。这是源码级守卫验证，不是二进制字节级验证。相关基线见 `tests/storage/migration-v6.test.ts`、`tests/storage/migration-v7.test.ts`。
+- 退回旧版本前先处理未决调用并恢复升级前的一致性备份；有 WAL 时不能只复制主 DB 文件。
+
 ## 人审 flag
 
 `goal_seeking` 且 `success_predicate_ref` 不是合成 `sample_recovered` 时，模型交 `flag_recovered` 会停在 `awaiting_verify`，不会自己标完成。

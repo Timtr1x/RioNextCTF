@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { applyExecuteLimitFlags, applyFinalizationFlags, parseWorkersFlag, resolveRuntimeConfig } from "../contracts/config.ts";
 import { Engine, restoreEngineData } from "../controller/engine.ts";
 import { DomainError } from "../domain/errors.ts";
 import { runReactBaseline } from "../eval/baseline-react.ts";
+import { auditCampaign, formatLifecycleAudit, listAuditCampaigns, openAuditDatabase } from "../gateway/lifecycle-audit.ts";
 import { HELP, flagString, parseArgs, resolveCampaignId } from "./args.ts";
 import { loadCampaignSpec, seedChallengeStep } from "./run-spec.ts";
 import { formatList, formatProgress, formatStatus, formatVerify } from "./format.ts";
@@ -163,6 +164,39 @@ async function main(): Promise<void> {
     }
     return;
   }
+  if (cmd === "audit") {
+    // C16: read-only. Open SQLite with readOnly:true and never construct an
+    // Engine (which would run the v7 migration and may write). On a legacy v6
+    // database the report derives phases from ledger keys instead.
+    try {
+      const cfgAudit = resolveRuntimeConfig(dir, flags);
+      if (!existsSync(cfgAudit.db_path)) {
+        throw new DomainError(
+          "audit_database_missing",
+          `no database at ${cfgAudit.db_path}; check --data-dir or run a campaign first`,
+          "invalid_input",
+          { db_path: cfgAudit.db_path },
+        );
+      }
+      const db = openAuditDatabase(cfgAudit.db_path);
+      try {
+        const id = resolveCampaignId(flags, positional, listAuditCampaigns(db));
+        const report = auditCampaign(db, id);
+        emit(report, json, formatLifecycleAudit(report));
+      } finally {
+        db.close();
+      }
+    } catch (err) {
+      if (err instanceof DomainError) {
+        console.error(`${err.code}: ${err.message}`);
+        process.exitCode = 2;
+      } else {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exitCode = 1;
+      }
+    }
+    return;
+  }
   if (cmd === "restore") {
     const from = flags.from;
     if (typeof from !== "string") throw new Error("--from is required");
@@ -172,14 +206,16 @@ async function main(): Promise<void> {
   if (cmd === "ui" || cmd === "web" || cmd === "serve") {
     const port = flags.port ? Number(flags.port) : 7780;
     const { startUiServer } = await import("../web/server.ts");
-    // Resolve runtime limits before serving: a broken runtime.json fails the
-    // command here, not after the port is open.
-    resolveRuntimeConfig(dir, flags);
+    // Resolve runtime limits once, before serving: a broken runtime.json fails
+    // the command here, not after the port is open. The same snapshot goes to
+    // the EngineHost so it never resolves a second, possibly different config.
+    const runtime = resolveRuntimeConfig(dir, flags);
     const ui = await startUiServer({
       dataDir: dir,
       port,
       maxCycles: flags["max-cycles"] ? Number(flags["max-cycles"]) : 1000,
       flags,
+      runtime,
     });
     console.log(`rionext ui ${ui.url}  data ${dir}`);
     console.log("campaigns started here run inside this process; Ctrl+C stops the server, not the data");
