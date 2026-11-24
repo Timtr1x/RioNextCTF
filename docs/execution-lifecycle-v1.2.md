@@ -1,6 +1,6 @@
 # 执行生命周期协议 v1.2
 
-> 适用代码：`c49a97b`（C14 已提交，含 C10–C16）。数据模型是 SQLite schema v7。工作树中的 C17 文档、README、Docker 脚本和 finish receipt 加固尚未提交。
+> 适用代码：`c8017c5`（C10–C17 及最终边界修复均已提交）。数据模型是 SQLite schema v7。
 > 本文只描述当前源码的真实行为。真实 Docker、真实模型配对和 Linux wrapper 集成不在本文冒充“已验证”，边界见 `docs/execution-lifecycle-acceptance.md`。
 > 协议版本 v1.2 指执行生命周期语义版本，不是 `schema_version`；战役 spec 仍是 `schema_version: 1`。
 

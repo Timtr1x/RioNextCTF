@@ -1,6 +1,6 @@
 # 执行生命周期验收（C17）
 
-> 基线提交：`<由主代理填写最终 commit>`。当前 HEAD 是 `c49a97b`（C14 已提交）。工作树中尚未提交的是 C17 文档（含 `docs/ops.md`）/README、`tests/docker-acceptance.mjs` 和本次 finish receipt 加固（`src/storage/service.ts`、`tests/storage/authority-finish.test.ts`）。下面的测试结果对应这份工作树。
+> 基线提交：`c8017c5`（C10–C17 及最终边界修复均已提交）。下面的测试结果对应该提交。
 > 协议说明见 [`execution-lifecycle-v1.2.md`](execution-lifecycle-v1.2.md)。机器可读结果见 [`acceptance/execution-lifecycle-2026-11-24.json`](acceptance/execution-lifecycle-2026-11-24.json)。
 
 ## 1. 结论摘要
@@ -187,7 +187,7 @@ AU08/AU10–AU13 的 fail-closed 分支已由 `tests/storage/authority-finish.te
 
 以下计数和时长来自一次代表性运行；时长不是基准统计。
 
-命令：`npm test`（HEAD `c49a97b` + 本次 finish receipt 加固的未提交改动）
+命令：`npm test`（HEAD `c8017c5`）
 
 ```
 ℹ tests 674

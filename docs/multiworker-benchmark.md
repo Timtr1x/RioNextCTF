@@ -4,7 +4,7 @@
 
 ## 本次 C17 复核（2026-11-24）
 
-- 复核基线：`c49a97b`（C10–C16 已提交）；最终 commit 由主代理在合并后填写。
+- 复核基线：`c8017c5`（C10–C17 及最终边界修复均已提交）。
 - 配对评测：**仍未运行**。没有发起真实模型调用，`workers=1` 与 `workers=2` 两组都没有结果。
 - 原因：按本次验收约束，真实模型凭据不可用；不把 catalog 文件或旧密钥当作可用凭据，也不复制历史输出。
 - 结论：D08 保持 **pending**，不参与本轮代码验收的通过率；`docs/acceptance/execution-lifecycle-2026-11-24.json` 的 `result.real_model_benchmark` 为 `pending`。

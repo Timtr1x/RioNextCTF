@@ -4,20 +4,9 @@
   "protocol_doc": "docs/execution-lifecycle-v1.2.md",
   "acceptance_doc": "docs/execution-lifecycle-acceptance.md",
   "commit": {
-    "placeholder": "<FILL_BY_MAIN_AGENT>",
-    "baseline_head": "c49a97b055bbecc50516ff4021a58134a962e31c",
-    "working_tree_dirty": true,
-    "dirty_files": [
-      "README.md",
-      "docs/multiworker-benchmark.md",
-      "docs/ops.md",
-      "docs/execution-lifecycle-v1.2.md",
-      "docs/execution-lifecycle-acceptance.md",
-      "docs/acceptance/execution-lifecycle-2026-11-24.json",
-      "tests/docker-acceptance.mjs",
-      "src/storage/service.ts",
-      "tests/storage/authority-finish.test.ts"
-    ],
+    "baseline_head": "c8017c5",
+    "working_tree_dirty": false,
+    "dirty_files": [],
     "working_tree_sha256_at_capture": {
       "src/provider/transform.ts": "291951e2f56ae1f7d737238d2bcb310977f04617f768f4a502f84b2b7296ff7e",
       "src/tools/kali-adapter.ts": "c03ef4a5caefebac1d2e0a536a49f1c00afcc6f3229b75732271f3fc772de14a",
@@ -27,9 +16,11 @@
       "tests/kali/execution-evidence.test.ts": "8734964e3cc19175b92d12f0500fb2670564e4beafd121000146e8b77b585e18",
       "tests/kali/wrapper-linux.test.ts": "19146f97cc74812f5e71bc0498e006fd39a963c90ee406bd5096a825718243cf",
       "src/storage/service.ts": "463549008b855bde26ef1ecd19933afa57f644049083940bbdcc67de48a5a7f6",
-      "tests/storage/authority-finish.test.ts": "9dbab15f529543d573726fa95d120de305c8a0c07f4c4a0a47081bdad4b3af94"
+      "tests/storage/authority-finish.test.ts": "9dbab15f529543d573726fa95d120de305c8a0c07f4c4a0a47081bdad4b3af94",
+      "src/gateway/dispatch.ts": "7baf6a04658b42fe7c27f0184dc327526650eff7cc5f84a612fea241cf30c247",
+      "src/gateway/gateways.ts": "fa319f58f5b78eaf770713f7eaec8894729a2972ced0c62f640a641e7f0bbb70"
     },
-    "note": "HEAD c49a97b055bbecc50516ff4021a58134a962e31c contains C14. The recorded hashes cover the six C14 files, src/provider/transform.ts, and the receipt hardening in src/storage/service.ts plus tests/storage/authority-finish.test.ts. The latter two are uncommitted working-tree files. The main agent must fill the final commit SHA."
+    "note": "HEAD c8017c5 contains C10-C17 and the final deadline/pre-v6 edge-case fixes. The captured hashes cover the C14 evidence files, provider usage transform, receipt hardening, and the final gateway boundary changes. Real Docker and real-model acceptance remain pending."
   },
   "environment": {
     "date": "2026-11-24",
