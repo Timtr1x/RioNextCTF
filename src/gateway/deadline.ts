@@ -4,6 +4,105 @@ export interface DeadlineResult<T> {
   residual: "none" | "uncertain" | "timeout";
 }
 
+/** Node timers store delays in a signed 32-bit int; larger values fire at once. */
+export const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+export interface CancelSource {
+  signal?: AbortSignal;
+  /** Reason recorded when this source fires. */
+  reason: string;
+}
+
+export interface Cancellation {
+  signal: AbortSignal;
+  readonly reason: string | null;
+  readonly aborted: boolean;
+  /** Removes every listener/timer. Idempotent; never aborts the signal. */
+  dispose(): void;
+}
+
+/**
+ * One per-call cancellation switch for the whole model lifecycle: worker /
+ * engine abort, the caller's stream signal, lease loss, gateway close and the
+ * campaign/call fixed deadline all feed the same AbortSignal used by the
+ * semaphore queue and the provider request.
+ *
+ * Listeners use `{ once: true }` and are removed by `dispose()`, so a stream
+ * that ends normally never leaves listeners on a long-lived worker signal.
+ * `dispose()` is idempotent and does not abort; only a real source or the
+ * deadline aborts the combined signal.
+ */
+export function cancellationSignal(
+  sources: readonly CancelSource[],
+  deadline?: { at: number; reason: string },
+): Cancellation {
+  const ctrl = new AbortController();
+  const cleanups: Array<() => void> = [];
+  let reason: string | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
+  const fire = (why: string): void => {
+    if (ctrl.signal.aborted) return;
+    reason = why;
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    ctrl.abort(why);
+  };
+  /**
+   * Node's timers store the delay in a signed 32-bit int: anything above
+   * 2147483647ms (~24.8 days) fires immediately. A 30-day campaign deadline
+   * would therefore abort a live call. Clamp the wait and re-arm until the
+   * real instant; clock jumps in either direction are handled the same way.
+   */
+  const arm = (): void => {
+    if (disposed || ctrl.signal.aborted || !deadline) return;
+    const remaining = deadline.at - Date.now();
+    if (remaining <= 0) {
+      fire(deadline.reason);
+      return;
+    }
+    timer = setTimeout(() => {
+      timer = null;
+      if (disposed || ctrl.signal.aborted) return;
+      if (Date.now() >= deadline.at) fire(deadline.reason);
+      else arm();
+    }, Math.min(remaining, MAX_TIMER_DELAY_MS));
+    timer.unref?.();
+  };
+  for (const source of sources) {
+    const signal = source.signal;
+    if (!signal) continue;
+    if (signal.aborted) {
+      fire(source.reason);
+      break;
+    }
+    const listener = (): void => fire(source.reason);
+    signal.addEventListener("abort", listener, { once: true });
+    cleanups.push(() => signal.removeEventListener("abort", listener));
+  }
+  if (!ctrl.signal.aborted) arm();
+  return {
+    signal: ctrl.signal,
+    get reason(): string | null {
+      return reason;
+    },
+    get aborted(): boolean {
+      return ctrl.signal.aborted;
+    },
+    dispose(): void {
+      if (disposed) return;
+      disposed = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      for (const cleanup of cleanups.splice(0, cleanups.length)) cleanup();
+    },
+  };
+}
+
 export interface RunDeadlineSource {
   getRun(runId: string): Record<string, unknown>;
 }

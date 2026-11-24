@@ -295,11 +295,16 @@ export function extractText(protocol: Protocol, json: unknown): string {
   return JSON.stringify(obj).slice(0, 2000);
 }
 
-export function extractUsage(json: unknown): { input: number; output: number; totalTokens: number } {
-  if (!json || typeof json !== "object") return { input: 0, output: 0, totalTokens: 0 };
+/**
+ * Missing usage is UNKNOWN, not zero: returning a zero object made a provider
+ * that omitted the field look like a trustworthy free call. The gateway then
+ * settles the reserved estimate instead of pretending measured usage.
+ */
+export function extractUsage(json: unknown): { input: number; output: number; totalTokens: number } | undefined {
+  if (!json || typeof json !== "object") return undefined;
   const obj = json as Record<string, unknown>;
   const usage = obj.usage;
-  if (!usage || typeof usage !== "object") return { input: 0, output: 0, totalTokens: 0 };
+  if (!usage || typeof usage !== "object" || Array.isArray(usage)) return undefined;
   const u = usage as Record<string, unknown>;
   const input = Number(u.input_tokens ?? u.prompt_tokens ?? u.input ?? 0) || 0;
   const output = Number(u.output_tokens ?? u.completion_tokens ?? u.output ?? 0) || 0;

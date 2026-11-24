@@ -11,6 +11,7 @@
  *  - Every Permit releases at most once; permits are the only way to release.
  */
 import { invalidInput } from "../domain/errors.ts";
+import { MAX_TIMER_DELAY_MS } from "./deadline.ts";
 
 export interface Permit {
   release(): void;
@@ -51,13 +52,18 @@ interface Waiter {
 export class Semaphore {
   private activeCount = 0;
   private readonly waiters: Waiter[] = [];
-  private readonly capacity: number;
+  private readonly limit: number;
 
   constructor(capacity: number) {
     if (typeof capacity !== "number" || !Number.isSafeInteger(capacity) || capacity < 1) {
       throw invalidInput("semaphore_capacity", `semaphore capacity must be a safe integer >= 1, got ${capacity}`);
     }
-    this.capacity = capacity;
+    this.limit = capacity;
+  }
+
+  /** The configured capacity. Read-only; limits never change under a queue. */
+  get capacity(): number {
+    return this.limit;
   }
 
   get active(): number {
@@ -73,23 +79,49 @@ export class Semaphore {
     if (options.deadlineAt != null && options.deadlineAt <= Date.now()) {
       return Promise.reject(new QueueDeadlineError());
     }
-    if (this.activeCount < this.capacity) {
+    if (this.activeCount < this.limit) {
       this.activeCount += 1;
       return Promise.resolve(this.newPermit());
     }
     return new Promise<Permit>((resolve, reject) => {
       const waiter: Waiter = { state: "queued", resolve, reject, signal: options.signal, deadlineAt: options.deadlineAt };
-      if (options.deadlineAt != null) {
-        waiter.timer = setTimeout(() => this.cancel(waiter, new QueueDeadlineError()), options.deadlineAt - Date.now());
-        // A forgotten waiter must not keep the process alive.
-        waiter.timer.unref?.();
-      }
       if (options.signal) {
         waiter.onAbort = () => this.cancel(waiter, queueAbortError());
         options.signal.addEventListener("abort", waiter.onAbort, { once: true });
+        // Aborted between the entry check and listener registration.
+        if (options.signal.aborted) {
+          this.cancel(waiter, queueAbortError());
+          return;
+        }
       }
+      // Enqueue before arming: an already-expired deadline must be spliced out,
+      // never left as a cancelled waiter in the queue.
       this.waiters.push(waiter);
+      if (options.deadlineAt != null) this.armDeadline(waiter);
     });
+  }
+
+  /**
+   * Arm a queued waiter's deadline with a safe delay. Node fires delays above
+   * 2^31-1ms immediately; a 30-day deadline would otherwise reject the waiter
+   * as soon as it queues. Clamp, then re-check/re-arm until the real instant.
+   */
+  private armDeadline(waiter: Waiter): void {
+    if (waiter.state !== "queued" || waiter.deadlineAt == null) return;
+    const remaining = waiter.deadlineAt - Date.now();
+    if (remaining <= 0) {
+      this.cancel(waiter, new QueueDeadlineError());
+      return;
+    }
+    waiter.timer = setTimeout(() => {
+      waiter.timer = undefined;
+      if (waiter.state !== "queued") return;
+      if (waiter.deadlineAt == null) return;
+      if (Date.now() >= waiter.deadlineAt) this.cancel(waiter, new QueueDeadlineError());
+      else this.armDeadline(waiter);
+    }, Math.min(remaining, MAX_TIMER_DELAY_MS));
+    // A forgotten waiter must not keep the process alive.
+    waiter.timer.unref?.();
   }
 
   private newPermit(): Permit {
@@ -132,6 +164,10 @@ export class Semaphore {
   private handoff(): void {
     while (this.waiters.length > 0) {
       const next = this.waiters[0]!;
+      if (next.state !== "queued") {
+        this.waiters.shift();
+        continue;
+      }
       if (next.signal?.aborted) {
         this.cancel(next, queueAbortError());
         continue;

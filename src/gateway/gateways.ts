@@ -4,11 +4,11 @@ import type { WriteAuthority } from "../contracts/authority.ts";
 import { DomainError, denied } from "../domain/errors.ts";
 import { hashJson } from "../domain/fingerprint.ts";
 import type { EffectClass, RunLease } from "../domain/types.ts";
-import { createScriptedErrorStream } from "../runtime/pi/scripted-stream.ts";
+import { createScriptedAbortStream, createScriptedErrorStream, isUsageTrusted } from "../runtime/pi/scripted-stream.ts";
 import type { StorageService } from "../storage/service.ts";
 import { BudgetLedger } from "./budget-ledger.ts";
-import { leaseWatchSignal, runWithLeaseWatch } from "./deadline.ts";
-import type { Permit, Semaphore } from "./semaphore.ts";
+import { cancellationSignal, leaseWatchSignal, runWithLeaseWatch } from "./deadline.ts";
+import { QueueDeadlineError, type Permit, type Semaphore } from "./semaphore.ts";
 import type { DispatchGate } from "./dispatch.ts";
 import { InvocationBook, type InvocationRecord } from "./invocation.ts";
 import { InvocationResolution } from "./invocation-resolution.ts";
@@ -106,6 +106,10 @@ export class ModelGateway {
   lastCall: ModelCallRecord | null = null;
   private readonly finalizeMaxTokens: number;
   private readonly resolution: InvocationResolution;
+  /** Worker-internal abort switch and the Engine/RunScope signal. */
+  private readonly workerSignals: AbortSignal[];
+  /** Gateway lifecycle: close aborts queued and in-flight calls, idempotently. */
+  private readonly closeCtrl = new AbortController();
 
   constructor(
     private readonly storage: StorageService,
@@ -116,17 +120,52 @@ export class ModelGateway {
     private readonly modelId: string,
     private readonly providerName = "scripted",
     private readonly reserveTokens = 16,
-    extra: { finalizeMaxTokens?: number; semaphore?: Semaphore } = {},
+    extra: {
+      finalizeMaxTokens?: number;
+      semaphore?: Semaphore;
+      /** Cancellation sources owned by the worker/engine (not the caller). */
+      signals?: readonly AbortSignal[];
+    } = {},
   ) {
     this.finalizeMaxTokens = Math.max(1, extra.finalizeMaxTokens ?? 12800);
     this.sem = extra.semaphore ?? null;
+    this.workerSignals = (extra.signals ?? []).filter(Boolean);
     this.resolution = new InvocationResolution(storage);
   }
 
   private readonly sem: Semaphore | null;
 
   closeAdmission(): void {
+    if (this.closed) return;
     this.closed = true;
+    // A closed gateway is cancelled, not merely refusing new work: queued
+    // callers must leave the semaphore queue instead of waiting for a slot.
+    this.closeCtrl.abort("gateway_closed");
+  }
+
+  private preCancelled(): string | null {
+    if (this.closed) return "gateway_closed";
+    if (this.closeCtrl.signal.aborted) return "gateway_closed";
+    for (const signal of this.workerSignals) if (signal.aborted) return "cancelled";
+    return null;
+  }
+
+  private abortStream(model: Model<string>, reason: string): AssistantMessageEventStream {
+    return createScriptedAbortStream(model, reason);
+  }
+
+  /** Fixed campaign/call deadline, whichever comes first. */
+  private callDeadline(campDeadline: number | null | undefined, callOpts: unknown): { at: number; reason: string } | undefined {
+    const candidates: Array<{ at: number; reason: string }> = [];
+    if (campDeadline != null && Number.isFinite(Number(campDeadline)) && Number(campDeadline) > 0) {
+      candidates.push({ at: Number(campDeadline), reason: "campaign_deadline" });
+    }
+    const timeout = Number((callOpts as { timeoutMs?: unknown } | null)?.timeoutMs);
+    if (Number.isFinite(timeout) && timeout > 0) {
+      candidates.push({ at: Date.now() + timeout, reason: "call_timeout" });
+    }
+    candidates.sort((a, b) => a.at - b.at);
+    return candidates[0];
   }
 
 
@@ -186,81 +225,152 @@ export class ModelGateway {
     settle: SettleOnce,
   ): Promise<AssistantMessageEventStream> {
     let permit: Permit | null = null;
-    if (this.sem) {
-      // Queue with the real call signal plus a lease watcher that follows the
-      // database deadline: an aborted worker leaves the queue immediately, and
-      // a live worker's renewals never strand a queued call behind a stale TTL.
-      const callSignal = (callOpts as { signal?: AbortSignal } | null)?.signal;
-      const watch = leaseWatchSignal(this.storage, this.lease.run_id);
-      const queueSignal = callSignal ? AbortSignal.any([callSignal, watch.signal]) : watch.signal;
+    const callSignal = (callOpts as { signal?: AbortSignal } | null)?.signal;
+    // The run lease is watched in the database (renewals move the row), while
+    // the campaign hard deadline and the provider call timeout are fixed for
+    // this call. Both feed the same cancellation switch as the worker signals.
+    const watch = leaseWatchSignal(this.storage, this.lease.run_id);
+    const campDeadline = (() => {
       try {
-        permit = await this.sem.acquire({ signal: queueSignal });
-      } catch (err) {
-        watch.stop();
-        // Never granted => provably never sent: release the reservation.
-        const reason = watch.signal.aborted ? "lease_expired" : "queue_aborted";
-        settle.neverSent(reason);
-        return errorStream(callModel, reason);
+        return this.storage.getCampaign(this.lease.campaign_id).spec.budget.deadline_ms;
+      } catch {
+        return null;
       }
-      watch.stop();
+    })();
+    const deadline = this.callDeadline(campDeadline, callOpts);
+    const cancel = cancellationSignal(
+      [
+        ...this.workerSignals.map((signal) => ({ signal, reason: "cancelled" })),
+        { signal: this.closeCtrl.signal, reason: "gateway_closed" },
+        { signal: callSignal, reason: "queue_aborted" },
+        { signal: watch.signal, reason: "lease_expired" },
+      ],
+      deadline,
+    );
+    const cleanup = (): void => {
+      try {
+        permit?.release();
+      } finally {
+        permit = null;
+        cancel.dispose();
+        watch.stop();
+      }
+    };
+    const failClean = (reason: string): AssistantMessageEventStream => {
+      cleanup();
+      this.lastError = reason;
+      return errorStream(callModel, reason);
+    };
+    const neverSent = (reason: string): AssistantMessageEventStream => {
+      cleanup();
+      this.lastError = reason;
+      try {
+        settle.neverSent(reason);
+      } catch (err) {
+        // A DB fault here must not turn a controlled denial into an unhandled
+        // rejection; recovery settles the still-open prepared row later.
+        this.lastError = `settle_never_sent_failed:${err instanceof Error ? err.message : String(err)}`;
+      }
+      return errorStream(callModel, reason);
+    };
+
+    if (this.sem) {
+      try {
+        permit = await this.sem.acquire({ signal: cancel.signal, deadlineAt: deadline?.at });
+      } catch (err) {
+        // Never granted => provably never sent: release the reservation.
+        const reason =
+          cancel.reason ??
+          (deadline && Date.now() >= deadline.at
+            ? deadline.reason
+            : err instanceof QueueDeadlineError
+              ? "queue_deadline"
+              : "queue_aborted");
+        return neverSent(reason);
+      }
+      // Grant vs cancel in the same turn: acquire() resolved the permit, but
+      // the abort may have fired before this await continuation ran. The call
+      // was still never sent, so release the slot and the reserve together.
+      if (cancel.signal.aborted) {
+        return neverSent(cancel.reason ?? "queue_aborted");
+      }
+    }
+    if (!this.sem && cancel.signal.aborted) {
+      return neverSent(cancel.reason ?? "queue_aborted");
     }
     // Whether or not a queue exists, revalidate against the database right
     // before sending (H01 §3.4 step 4): a campaign paused/cancelled or a run
     // reclaimed while we prepared/queued must never reach the provider.
-    const deny = this.revalidateBeforeSend();
+    let deny: string | null;
+    try {
+      deny = this.revalidateBeforeSend();
+    } catch (err) {
+      // The lock/admission query failed before any send: release the slot and
+      // the cancellation watchers, then release the reserve as never-sent.
+      return neverSent(`admission_check_failed:${err instanceof Error ? err.message : String(err)}`);
+    }
     if (deny) {
-      permit?.release();
-      settle.neverSent(deny);
-      return errorStream(callModel, deny);
+      return neverSent(deny);
     }
     // Pre-send CAS: recovery may have released this prepared reservation (the
     // run's send right was revoked) or converted it to a liability. Either
     // way the CAS fails and no provider request is made — a settled budget is
     // never revived by a slow sender.
-    const began = this.resolution.beginSend(inv.id);
+    let began: ReturnType<InvocationResolution["beginSend"]>;
+    try {
+      began = this.resolution.beginSend(inv.id);
+    } catch (err) {
+      // The transaction may have committed without telling us; leave the row
+      // to recovery but never leak the permit or the cancellation watchers.
+      return failClean(`send_admission_failed:${err instanceof Error ? err.message : String(err)}`);
+    }
     if (!began.committed) {
-      permit?.release();
+      cleanup();
       this.lastError = "invocation_settled";
       return errorStream(callModel, "invocation_settled");
     }
+    // The provider sees the same combined signal: worker/engine abort, caller
+    // abort, gateway close, lease loss and the fixed deadline all reach the
+    // transport instead of only the queue.
+    const protectedOpts = { ...(callOpts as Record<string, unknown>), signal: cancel.signal };
     this.modelSends += 1;
     let raw: AssistantMessageEventStream;
     try {
-      raw = await this.inner(callModel, context, callOpts as never);
+      raw = await this.inner(callModel, context, protectedOpts as never);
     } catch (err) {
       // This is an explicit provider-construction failure: the caller reports
       // it as never-sent. The unified commit itself never infers "not sent"
       // merely from the absence of a Stream object.
-      permit?.release();
-      settle.neverSent(String(err instanceof Error ? err.message : err));
-      return errorStream(callModel, err instanceof Error ? err.message : String(err));
+      const reason = err instanceof Error ? err.message : String(err);
+      return neverSent(reason);
     }
     // Terminal observation independent of the consumer: budget and slot settle
     // exactly once when the stream truly ends, even if nobody calls result().
     const orig = raw.result.bind(raw) as () => Promise<SettleMessage>;
     const terminal = orig();
-    void terminal.then(
-      (msg) => {
+    const observe = (settleFn: () => void, label: string): void => {
+      try {
+        settleFn();
+      } catch (err) {
         // The observer's own DB failure must never become an unhandled
-        // rejection; the stream result still reaches its consumer.
-        try {
-          settle.ok(msg);
-        } catch (err) {
-          this.lastError = `settle_ok_failed:${err instanceof Error ? err.message : String(err)}`;
-        } finally {
-          permit?.release();
-        }
-      },
-      (err) => {
-        try {
-          settle.err(err);
-        } catch (settleErr) {
-          this.lastError = `settle_err_failed:${settleErr instanceof Error ? settleErr.message : String(settleErr)}`;
-        } finally {
-          permit?.release();
-        }
-      },
-    );
+        // rejection. The invocation stays non-terminal in the database, so
+        // recovery/adjudication can still settle it later; the slot is real
+        // transport state and is released here.
+        this.lastError = `${label}:${err instanceof Error ? err.message : String(err)}`;
+      } finally {
+        cleanup();
+      }
+    };
+    void terminal
+      .then(
+        (msg) => observe(() => settle.ok(msg), "settle_ok_failed"),
+        (err) => observe(() => settle.err(err), "settle_err_failed"),
+      )
+      .catch((err: unknown) => {
+        // Belt and braces: a throwing cleanup must not escape as an unhandled
+        // rejection either.
+        this.lastError = `settle_observer_failed:${err instanceof Error ? err.message : String(err)}`;
+      });
     // Every consumer shares the one underlying promise: no double settle, and
     // errors still propagate to whoever awaits result().
     (raw as unknown as { result: () => Promise<unknown> }).result = () => terminal;
@@ -276,6 +386,13 @@ export class ModelGateway {
     if (this.closed) {
       return errorStream(model, "gateway admission closed");
     }
+    // Already-cancelled worker/engine or caller: no reservation is created for
+    // a call that provably cannot be sent. Cancellation reports an abort
+    // stream (the agent's cancelled classification), not a provider error.
+    const pre = this.preCancelled();
+    if (pre === "gateway_closed") return errorStream(model, "gateway_closed");
+    if (pre) return this.abortStream(model, pre);
+    if (options?.signal?.aborted) return this.abortStream(model, "cancelled");
     const camp = this.storage.getCampaign(this.lease.campaign_id);
     if (camp.cancel_epoch > this.lease.cancel_epoch || camp.state === "cancelled") {
       return errorStream(model, "campaign cancelled");
@@ -565,11 +682,21 @@ class SettleOnce {
 
   ok(msg: SettleMessage): void {
     if (this.done) return;
+    // A message without provider-attested usage carries only a synthetic
+    // display number (scripted streams default to 12, or the provider omitted
+    // the usage field entirely). That number is never trusted as measured.
+    if (!isUsageTrusted(msg)) {
+      // aborted/error: unknown usage is a conservative liability at the
+      // reserve, never a fabricated actual. Successful streams keep their
+      // completed state and settle at the same reserved estimate.
+      if (msg.stopReason === "aborted" || msg.stopReason === "error") this.unknownUsage(msg);
+      else this.estimatedUsage(msg);
+      return;
+    }
     // Validate before marking done: invalid provider usage must not be written
     // as measured usage, and it must not strand a live row without an event.
     const parsed = parseUsageTokens(msg.usage?.totalTokens, this.inv.reserved_tokens);
     if (!parsed.ok) {
-      this.done = true;
       const reserved = this.reserved();
       const outcome = this.resolution.commit({
         invocationId: this.inv.id,
@@ -591,6 +718,7 @@ class SettleOnce {
           },
         ],
       });
+      this.done = true;
       if (!outcome.committed) {
         this.resolution.recordUsageRejected(this.campaignId, this.inv.id, {
           reason: parsed.reason,
@@ -600,7 +728,6 @@ class SettleOnce {
       }
       return;
     }
-    this.done = true;
     const failed = msg.stopReason === "error" || msg.stopReason === "aborted";
     const tokens = parsed.tokens;
     const reserved = this.reserved();
@@ -620,11 +747,84 @@ class SettleOnce {
       },
       lateBody: { kind: "model_result", stop_reason: msg.stopReason ?? null, usage: msg.usage ?? null, note: "late model result" },
     });
+    // Only a committed settlement closes this observer. If the DB transaction
+    // threw, the prepared/dispatching row stays for recovery and a later
+    // observation may still settle it.
+    this.done = true;
+  }
+
+  /**
+   * The stream completed but the provider did not report usage. The documented
+   * fallback is the existing reservation: the call is completed and charged at
+   * the reserve estimate, never at the scripted display number or zero.
+   */
+  private estimatedUsage(msg: SettleMessage): void {
+    const reserved = this.reserved();
+    this.resolution.commit({
+      invocationId: this.inv.id,
+      campaignId: this.campaignId,
+      fromStates: ["prepared", "dispatching", "running", "uncertain"],
+      toState: "completed",
+      error: msg.errorMessage ?? undefined,
+      status: msg.stopReason,
+      // The old fallback for a successful stream: the reserve is the estimate.
+      actualTokens: reserved.tokens,
+      budget: {
+        action: "auto",
+        reserved,
+        actual: { calls: reserved.calls, tokens: reserved.tokens, cost: reserved.cost },
+        source: "model.stream.estimated_usage",
+      },
+      lateBody: {
+        kind: "model_result",
+        stop_reason: msg.stopReason ?? null,
+        usage: null,
+        note: "provider usage missing; reserved estimate charged",
+      },
+    });
+    this.done = true;
+  }
+
+  /**
+   * The transport ended as abort/error but usage is unknown. Keep the reserve
+   * as the conservative liability-final; never write actual_tokens/actual_cost
+   * from a synthetic message value.
+   */
+  private unknownUsage(msg: SettleMessage): void {
+    const reserved = this.reserved();
+    const failed = msg.stopReason === "aborted" || msg.stopReason === "error";
+    this.resolution.commit({
+      invocationId: this.inv.id,
+      campaignId: this.campaignId,
+      fromStates: ["prepared", "dispatching", "running", "uncertain"],
+      // A successful stream with unknown usage is completed; only an aborted
+      // or errored transport is failed. Money is conservative in both cases.
+      toState: failed ? "failed_known" : "completed",
+      error: failed ? (msg.errorMessage ?? `unknown_usage:${msg.stopReason ?? "error"}`) : undefined,
+      status: msg.stopReason,
+      // No actualTokens actualCost: unknown is not zero and not measured.
+      budget: {
+        action: "reconcile",
+        reserved,
+        actual: reserved,
+        source: failed
+          ? msg.stopReason === "aborted"
+            ? "model.stream.aborted_unknown_usage"
+            : "model.stream.error_unknown_usage"
+          : "model.stream.completed_unknown_usage",
+      },
+      lateBody: {
+        kind: "model_unknown_usage",
+        stop_reason: msg.stopReason ?? null,
+        error: msg.errorMessage ?? null,
+        note: "provider did not report trustworthy usage; reserve charged",
+      },
+    });
+    this.done = true;
   }
 
   neverSent(reason: string): void {
     if (this.done) return;
-    this.done = true;
     const reserved = this.reserved();
     this.resolution.commit({
       invocationId: this.inv.id,
@@ -640,11 +840,11 @@ class SettleOnce {
       },
       lateBody: { kind: "model_never_sent", reason },
     });
+    this.done = true;
   }
 
   err(err: unknown): void {
     if (this.done) return;
-    this.done = true;
     const reserved = this.reserved();
     this.resolution.commit({
       invocationId: this.inv.id,
@@ -663,6 +863,7 @@ class SettleOnce {
       },
       lateBody: { kind: "model_transport_error", error: String(err) },
     });
+    this.done = true;
   }
 }
 

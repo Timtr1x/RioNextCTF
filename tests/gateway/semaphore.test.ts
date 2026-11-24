@@ -241,3 +241,21 @@ test("S16: 200 rounds of mixed queue/timeout/cancel/handoff end with no leaks", 
   assert.equal(sem.active, 0, "no leaked slots");
   assert.equal(sem.queued, 0, "no leaked waiters");
 });
+
+test("S17: a 30-day wait deadline is clamped, stays queued, then receives the released slot", async () => {
+  const sem = new Semaphore(1);
+  const holder = await sem.acquire();
+  const pending = sem.acquire({ deadlineAt: Date.now() + 30 * 24 * 60 * 60_000 });
+  await tick();
+  assert.equal(sem.queued, 1, "the waiter is queued");
+  // The old bug overflowed setTimeout and rejected this immediately.
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(sem.queued, 1, "a 30-day deadline must not fire during the wait");
+  assert.equal(sem.active, 1, "the holder still owns the only slot");
+  holder.release();
+  const permit = await pending;
+  assert.equal(sem.active, 1, "the released slot went to the long-deadline waiter");
+  assert.equal(sem.queued, 0);
+  permit.release();
+  assert.equal(sem.active, 0);
+});

@@ -3,6 +3,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DomainError } from "../domain/errors.ts";
+import type { RuntimeConfig } from "../contracts/config.ts";
 import { EngineHost } from "./engine-host.ts";
 import { TaskRegistry } from "./tasks.ts";
 import { registerCampaignRoutes } from "./routes-campaigns.ts";
@@ -47,6 +48,8 @@ export interface UiServerOptions {
   serveStatic?: boolean;
   /** CLI flags forwarded into runtime-config resolution (flags > env > runtime.json). */
   flags?: Record<string, string | boolean>;
+  /** Snapshot already resolved by the CLI entry; when present it is used as-is. */
+  runtime?: RuntimeConfig;
 }
 
 export interface UiServer {
@@ -135,7 +138,11 @@ function matchRoute(routes: Route[], method: string, path: string): { route: Rou
 }
 
 export async function startUiServer(options: UiServerOptions): Promise<UiServer> {
-  const host = new EngineHost(options.dataDir, { maxCycles: options.maxCycles, flags: options.flags });
+  const host = new EngineHost(options.dataDir, {
+    maxCycles: options.maxCycles,
+    flags: options.flags,
+    runtime: options.runtime,
+  });
   const tasks = new TaskRegistry();
   const ops: OpsContext = { healthCache: { at: 0, value: null } };
   const routes: Route[] = [];

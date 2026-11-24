@@ -6,10 +6,10 @@
  */
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { Engine, openEngine } from "../controller/engine.ts";
+import { Engine, openEngineWithConfig } from "../controller/engine.ts";
 import { invalidInput } from "../domain/errors.ts";
 import { Semaphore } from "../gateway/semaphore.ts";
-import { resolveRuntimeConfig } from "../contracts/config.ts";
+import { freezeRuntimeConfig, resolveRuntimeConfig, type RuntimeConfig } from "../contracts/config.ts";
 import { seedChallengeStep, specFromInput, specFromUrl, type LoadedRun } from "../cli/run-spec.ts";
 import { fetchAttachment } from "../domain/attachment-fetch.ts";
 import type { ContestQuestion, FetchLike } from "./api.ts";
@@ -96,7 +96,8 @@ function briefFor(q: ContestQuestion): string {
 
 class EngineCampaignHandle implements CampaignHandle {
   constructor(
-    private readonly engine: Engine,
+    /** Exposed read-only for host tests and status tooling. */
+    readonly engine: Engine,
     readonly campaignId: string,
     private readonly contestDir: string,
     private readonly shared: boolean,
@@ -170,6 +171,8 @@ class EngineCampaignHandle implements CampaignHandle {
 
 export class EngineRunnerFactory implements RunnerFactory {
   private controlEngine: Engine | null = null;
+  /** One frozen runtime snapshot for the whole factory (slots x workers). */
+  readonly runtime: RuntimeConfig;
   /** One provider cap across all slot engines (slots x workers). The capacity
    *  comes from the resolved runtime config (runtime.json < env < flags),
    *  never a hardcoded number (P2-02). */
@@ -179,7 +182,8 @@ export class EngineRunnerFactory implements RunnerFactory {
     readonly contestDir: string,
     private readonly opts: EngineRunnerOptions = {},
   ) {
-    this.modelSemaphore = new Semaphore(resolveRuntimeConfig(contestDir, opts.flags ?? {}).max_inflight_model_calls);
+    this.runtime = freezeRuntimeConfig(resolveRuntimeConfig(contestDir, opts.flags ?? {}));
+    this.modelSemaphore = new Semaphore(this.runtime.max_inflight_model_calls);
   }
 
   private log(line: string): void {
@@ -196,9 +200,14 @@ export class EngineRunnerFactory implements RunnerFactory {
     return this.modelSemaphore;
   }
 
-  private controlEngineGet(): Engine {
+  /** The control engine every slot reads through; built from the same snapshot. */
+  controlEngineGet(): Engine {
     if (!this.controlEngine) {
-      this.controlEngine = openEngine(this.contestDir, { silent: true, maxCycles: this.opts.maxCycles ?? 1000, modelSemaphore: this.modelSemaphore }, this.opts.flags);
+      this.controlEngine = openEngineWithConfig(this.runtime, {
+        silent: true,
+        maxCycles: this.opts.maxCycles ?? 1000,
+        modelSemaphore: this.modelSemaphore,
+      });
     }
     return this.controlEngine;
   }
@@ -241,7 +250,8 @@ export class EngineRunnerFactory implements RunnerFactory {
 
   open(campaignId: string): CampaignHandle {
     mkdirSync(join(this.contestDir, "workspace", campaignId), { recursive: true });
-    const engine = openEngine(this.contestDir, {
+    // Same frozen runtime and same limiter as control; only instance_id varies.
+    const engine = openEngineWithConfig(this.runtime, {
       silent: true,
       maxCycles: this.opts.maxCycles ?? 1000,
       kaliShared: this.opts.shared,

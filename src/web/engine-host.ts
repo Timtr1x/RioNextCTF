@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Engine } from "../controller/engine.ts";
-import { resolveRuntimeConfig, type RuntimeConfig } from "../contracts/config.ts";
+import { freezeRuntimeConfig, resolveRuntimeConfig, type RuntimeConfig } from "../contracts/config.ts";
 import { conflict } from "../domain/errors.ts";
 import { Semaphore } from "../gateway/semaphore.ts";
 
@@ -27,15 +27,21 @@ export interface RunEntry {
  */
 export class EngineHost {
   readonly control: Engine;
+  /** The one frozen runtime snapshot control and every campaign engine share. */
+  readonly runtime: RuntimeConfig;
   private readonly runs = new Map<string, RunEntry>();
-  private readonly runtime: RuntimeConfig;
   private readonly modelSemaphore: Semaphore;
 
   constructor(
     readonly dataDir: string,
-    private readonly options: { maxCycles?: number; flags?: Record<string, string | boolean> } = {},
+    private readonly options: {
+      maxCycles?: number;
+      flags?: Record<string, string | boolean>;
+      /** Pre-resolved snapshot from the CLI entry; avoids a second resolve. */
+      runtime?: RuntimeConfig;
+    } = {},
   ) {
-    this.runtime = resolveRuntimeConfig(dataDir, options.flags ?? {});
+    this.runtime = freezeRuntimeConfig(options.runtime ?? resolveRuntimeConfig(dataDir, options.flags ?? {}));
     this.modelSemaphore = new Semaphore(this.runtime.max_inflight_model_calls);
     this.control = new Engine(
       { ...this.runtime, instance_id: `ui-${randomUUID().slice(0, 8)}` },
@@ -45,6 +51,11 @@ export class EngineHost {
         modelSemaphore: this.modelSemaphore,
       },
     );
+  }
+
+  /** The process-wide provider limiter every engine in this host shares. */
+  get providerSemaphore(): Semaphore {
+    return this.modelSemaphore;
   }
 
   running(campaignId: string): RunEntry | undefined {

@@ -164,6 +164,17 @@ export function resolveRuntimeConfig(
   return cfg;
 }
 
+/**
+ * Freeze one resolved runtime snapshot for a host process. Entry points resolve
+ * once and hand the same immutable object to the control engine and every
+ * campaign engine, varying only `instance_id`; no engine may re-read a second
+ * runtime.json behind the host's back.
+ */
+export function freezeRuntimeConfig(cfg: RuntimeConfig): RuntimeConfig {
+  Object.freeze(cfg.finalization);
+  return Object.freeze(cfg);
+}
+
 /** The requested per-campaign worker count: spec.execution_policy. 1-8. */
 export function parseWorkersFlag(flags: Record<string, string | boolean>): number | null {
   if (!("workers" in flags)) return null;

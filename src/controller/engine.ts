@@ -100,7 +100,7 @@ export class Engine {
     this.modelReserveTokens = live?.reserveTokens ?? 16;
     this.factory = new PiWorkerFactory({
       storage: this.storage,
-      modelGatewayFor: (lease, inner) =>
+      modelGatewayFor: (lease, inner, signals) =>
         new ModelGateway(
           this.storage,
           this.budget,
@@ -110,7 +110,7 @@ export class Engine {
           live?.modelName ?? "scripted",
           live?.providerId ?? "scripted",
           live?.reserveTokens ?? 16,
-          { finalizeMaxTokens: this.config.finalization.max_output_tokens, semaphore: this.modelSem },
+          { finalizeMaxTokens: this.config.finalization.max_output_tokens, semaphore: this.modelSem, signals },
         ),
       toolGatewayFor: (lease) =>
         new ToolGateway(this.storage, this.budget, this.invocations, lease, this.dispatchGate, this.config.max_tool_calls_per_run),
@@ -126,6 +126,11 @@ export class Engine {
       kali: this.kali,
       liveStream: live?.stream,
     });
+  }
+
+  /** Read-only view of the process-wide provider limiter this engine uses. */
+  get providerSemaphore(): Semaphore {
+    return this.modelSem;
   }
 
   log(msg: string): void {
@@ -1014,7 +1019,9 @@ export class Engine {
       },
       provider_capacity: {
         scope: "service_process",
-        limit: this.config.max_inflight_model_calls,
+        // The real shared limiter, not the config declaration: contest/web
+        // engines pass the same object, so this is the process-wide cap.
+        limit: this.modelSem.capacity,
         active: this.modelSem.active,
         queued: this.modelSem.queued,
       },
@@ -1153,9 +1160,19 @@ function boundedConclusion(spec: CampaignSpec, world: LabWorld, coverage: Record
   return `In scope ${spec.scope.profile}, env ${world.env_rev}: sample not recovered. No statement that the world is safe.`;
 }
 
-export function openEngine(dataDir: string, options?: EngineOptions, flags?: Record<string, string | boolean>): Engine {
+/**
+ * Build an engine from an already-resolved runtime snapshot. Hosts (contest,
+ * web) use this so their control engine and every campaign engine share one
+ * frozen config and one semaphore; only instance_id differs.
+ */
+export function openEngineWithConfig(runtime: RuntimeConfig, options?: EngineOptions, instanceId?: string): Engine {
   return new Engine(
-    { ...resolveRuntimeConfig(dataDir, flags ?? {}), instance_id: `local-${randomUUID().slice(0, 8)}` },
+    { ...runtime, instance_id: instanceId ?? `local-${randomUUID().slice(0, 8)}` },
     options,
   );
+}
+
+/** Standalone entry: resolves the runtime exactly once for this process. */
+export function openEngine(dataDir: string, options?: EngineOptions, flags?: Record<string, string | boolean>): Engine {
+  return openEngineWithConfig(resolveRuntimeConfig(dataDir, flags ?? {}), options);
 }

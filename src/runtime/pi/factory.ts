@@ -45,7 +45,8 @@ export const ARTIFACT_SLICE_MAX = 50_000;
 
 export interface FactoryDeps {
   storage: StorageService;
-  modelGatewayFor: (lease: RunLease, inner: PiStreamFn) => ModelGateway;
+  /** `signals` carry the worker abort switch and the Engine/RunScope signal. */
+  modelGatewayFor: (lease: RunLease, inner: PiStreamFn, signals: readonly AbortSignal[]) => ModelGateway;
   toolGatewayFor: (lease: RunLease) => ToolGateway;
   chooseDecide: TurnChooser;
   chooseExecute: TurnChooser;
@@ -102,6 +103,8 @@ export class PiWorker implements WorkerRuntime {
   private stopAfterTurnReason: "turn_cap" | "tool_cap" | "finish" | null = null;
   private activeLease: RunLease | null = null;
   private activeContext: ContextPack | null = null;
+  /** Removes the Engine/RunScope abort listener when the run settles. */
+  private abortCleanup: (() => void) | null = null;
   /** Internal read set: starts as the context manifest's entity revisions and
    *  grows with graph_query reads. Drives read-set CAS and expected_revision
    *  defaults; the model never sends revision bookkeeping itself. */
@@ -129,22 +132,50 @@ export class PiWorker implements WorkerRuntime {
 
   async start(lease: RunLease, context: ContextPack, signal: AbortSignal): Promise<void> {
     this.abortCtrl = new AbortController();
-    signal.addEventListener("abort", () => this.abort());
+    // An already-aborted Engine/RunScope signal must be handled NOW, not by
+    // waiting for a future abort event: addEventListener on an aborted signal
+    // never fires.
+    if (signal.aborted) {
+      this.abortCtrl.abort(signal.reason);
+    } else {
+      const onAbort = (): void => this.abort();
+      signal.addEventListener("abort", onAbort, { once: true });
+      this.abortCleanup = () => signal.removeEventListener("abort", onAbort);
+    }
     this.activeLease = lease;
     this.activeContext = context;
     const chooser = this.mode === "decide" ? this.deps.chooseDecide : this.deps.chooseExecute;
     const inner = this.deps.liveStream ?? createScriptedStreamFn(chooser);
-    this.modelGateway = this.deps.modelGatewayFor(lease, inner);
+    this.modelGateway = this.deps.modelGatewayFor(lease, inner, [signal, this.abortCtrl.signal]);
     this.toolGateway = this.deps.toolGatewayFor(lease);
+    if (this.abortCtrl.signal.aborted) {
+      // Cancelled before the first turn: settle a cancelled outcome without
+      // constructing an agent or sending anything to the provider.
+      this.outcome = this.makeOutcome(lease, "cancelled", "cancelled before start", false);
+      this.phase = "settled";
+      this.settled = Promise.resolve(this.outcome);
+      return;
+    }
     this.settled = this.mode === "decide" ? this.runDecide(lease, context) : this.runExecute(lease, context);
     void this.settled;
   }
 
+  private cancelled(lease: RunLease): TaskOutcome {
+    return this.makeOutcome(lease, "cancelled", "cancelled", false);
+  }
+
   private async runDecide(lease: RunLease, context: ContextPack): Promise<TaskOutcome> {
+    if (this.abortCtrl?.signal.aborted) {
+      this.outcome = this.cancelled(lease);
+      this.phase = "settled";
+      return this.outcome;
+    }
     const tools = this.buildTools(lease, context);
     await this.runAgentLoop(lease, context, tools, this.deps.getMaxTurns().decide, "primary");
     if (!this.outcome) {
-      this.outcome = this.makeOutcome(lease, "incomplete_protocol", "missing finish tool", false);
+      this.outcome = this.abortCtrl?.signal.aborted
+        ? this.cancelled(lease)
+        : this.makeOutcome(lease, "incomplete_protocol", "missing finish tool", false);
     }
     this.phase = "settled";
     return this.outcome;
@@ -152,6 +183,11 @@ export class PiWorker implements WorkerRuntime {
 
   private async runExecute(lease: RunLease, context: ContextPack): Promise<TaskOutcome> {
     this.phase = "primary";
+    if (this.abortCtrl?.signal.aborted) {
+      this.outcome = this.cancelled(lease);
+      this.phase = "settled";
+      return this.outcome;
+    }
     const tools = this.buildTools(lease, context);
     const maxTurns = this.deps.getMaxTurns().execute;
     await this.runAgentLoop(lease, context, tools, maxTurns, "primary");
@@ -254,6 +290,8 @@ export class PiWorker implements WorkerRuntime {
     maxTurns: number,
     phase: WorkerPhase,
   ): Promise<void> {
+    // Cancellation can land between start()'s check and this first turn.
+    if (this.abortCtrl?.signal.aborted) return;
     const cfg = this.deps.getFinalization();
     const thinkingLevel =
       phase === "finalizing" ? "low" : this.deps.storage.getCampaign(lease.campaign_id).spec.model_policy.thinking_level;
@@ -607,7 +645,13 @@ export class PiWorker implements WorkerRuntime {
 
   async settle(): Promise<TaskOutcome> {
     if (!this.settled) throw new Error("worker not started");
-    return this.settled;
+    try {
+      return await this.settled;
+    } finally {
+      const cleanup = this.abortCleanup;
+      this.abortCleanup = null;
+      cleanup?.();
+    }
   }
 
   private makeOutcome(

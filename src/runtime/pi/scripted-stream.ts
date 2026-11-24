@@ -95,8 +95,12 @@ export function createToolStream(
   return emit(msg, reason);
 }
 
-export function createScriptedErrorStream(model: Model<string>, message: string): AssistantMessageEventStream {
-  const msg = baseAssistant(model, [{ type: "text", text: "" }], "error", message);
+export function createScriptedErrorStream(
+  model: Model<string>,
+  message: string,
+  usage?: Partial<Usage>,
+): AssistantMessageEventStream {
+  const msg = baseAssistant(model, [{ type: "text", text: "" }], "error", message, usage);
   const stream = createAssistantMessageEventStream();
   queueMicrotask(() => {
     stream.push({ type: "start", partial: msg });
@@ -115,6 +119,26 @@ export function createScriptedAbortStream(model: Model<string>, message: string)
   return stream;
 }
 
+/**
+ * Only a message built from provider-reported usage carries this marker.
+ * Scripted error/abort streams synthesise a display usage (12 tokens) so the
+ * agent loop has a well-formed message; that number must never become
+ * `actual_tokens` or replace the reserved liability.
+ */
+export function isUsageTrusted(message: unknown): boolean {
+  if (!message || typeof message !== "object") return false;
+  const marker = (message as { usage_trusted?: unknown }).usage_trusted;
+  // Our own streams always set this marker: true only when the usage came
+  // from the provider, false for the synthetic error/abort display value.
+  if (marker === true) return true;
+  if (marker === false) return false;
+  // Foreign/manual messages have no marker. A numeric total is evidence the
+  // provider supplied usage (negative/invalid values are then rejected by the
+  // usual validator); absent/non-numeric usage is unknown.
+  const total = (message as { usage?: { totalTokens?: unknown } }).usage?.totalTokens;
+  return typeof total === "number" && Number.isFinite(total);
+}
+
 function baseAssistant(
   model: Model<string>,
   content: AssistantMessage["content"],
@@ -122,7 +146,7 @@ function baseAssistant(
   errorMessage?: string,
   usage?: Partial<Usage>,
 ): AssistantMessage {
-  return {
+  const message: AssistantMessage = {
     role: "assistant",
     content,
     api: model.api,
@@ -139,6 +163,13 @@ function baseAssistant(
     errorMessage,
     timestamp: Date.now(),
   };
+  // Non-enumerable: wire/serialization shapes stay unchanged.
+  Object.defineProperty(message, "usage_trusted", {
+    value: usage !== undefined,
+    enumerable: false,
+    configurable: false,
+  });
+  return message;
 }
 
 function emit(msg: AssistantMessage, reason: "stop" | "toolUse" | "length"): AssistantMessageEventStream {
