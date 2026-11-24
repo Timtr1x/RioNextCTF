@@ -27,9 +27,38 @@ export function isKaliPayload(payload: unknown): payload is KaliPayload {
   return typeof p.bin === "string" && isKnownKaliBin(p.bin);
 }
 
+/** A host result that cannot prove the container process ended yet. */
+function isInFlight(result: {
+  pending?: boolean;
+  aborted?: boolean;
+  timedOut?: boolean;
+  spawnFailed?: boolean;
+}): boolean {
+  return Boolean(result.pending || result.aborted || result.timedOut || result.spawnFailed);
+}
+
+/** A browser/write receipt is only usable when it is structured JSON. An
+ *  empty or malformed receipt is not evidence of a completed action. */
+function hasStructuredReceipt(stdout: string): boolean {
+  const text = stdout.trim();
+  if (!text) return false;
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    return Boolean(parsed && typeof parsed === "object");
+  } catch {
+    return false;
+  }
+}
+
+/** Explicit docker-client failures on stderr, even when the CLI exit was 0. */
+function looksLikeHostError(stderr: string): boolean {
+  return /Cannot connect to the Docker daemon|error during connect|Error response from daemon|permission denied while trying to connect|docker: (?:Error|Cannot)|client\.(?:ContainerExec|ContainerInspect)|connection refused|The system cannot find the file specified/i.test(
+    stderr,
+  );
+}
+
 export class KaliEffectAdapter implements EffectAdapter {
   private n = 0;
-  private last = new Map<string, "unknown" | "completed" | "failed">();
 
   constructor(
     private readonly runtime: KaliRuntime,
@@ -41,7 +70,10 @@ export class KaliEffectAdapter implements EffectAdapter {
     this.n += 1;
     const execution_id = `kali_${invocationId}`;
     const opts = this.optsFor(invocationId);
+    const receiptEffect =
+      payload.kind === "playwright" || payload.kind === "browser" || payload.kind === "kali_write" || payload.op === "write";
     try {
+      let execCall = false;
       const result =
         payload.kind === "playwright" || payload.kind === "browser"
           ? this.runtime.playwright(opts, {
@@ -56,15 +88,22 @@ export class KaliEffectAdapter implements EffectAdapter {
             })
           : payload.kind === "kali_write" || payload.op === "write"
             ? this.runtime.writeWorkspace(opts, String(payload.path ?? ""), String(payload.content ?? ""))
-            : this.runtime.exec(opts, String(payload.bin ?? "nmap"), payload.args ?? [], {
+            : ((execCall = true),
+              this.runtime.exec(opts, String(payload.bin ?? "nmap"), payload.args ?? [], {
                 url: payload.url,
                 redirects: payload.redirects,
                 timeout_ms: payload.timeout_ms,
                 executionId: execution_id,
                 background: shouldBackgroundKali(String(payload.bin ?? "nmap"), payload.timeout_ms),
-              });
-      const pending = Boolean((result as { pending?: boolean }).pending);
-      this.last.set(execution_id, pending ? "unknown" : result.code === 0 ? "completed" : "failed");
+              }));
+      // An aborted/timed-out/spawn-failed host call is not a terminal result:
+      // the container process may still be alive. Nonzero exits and explicit
+      // host errors are checked once against the trusted end record. Browser
+      // and write keep their existing conservative query semantics.
+      let pending = execCall ? this.execPending(opts, execution_id, result) : isInFlight(result);
+      if (!pending && receiptEffect && (result.code !== 0 || !hasStructuredReceipt(result.stdout))) {
+        pending = true;
+      }
       (payload as KaliPayload & { _result?: unknown })._result = {
         stdout: result.stdout,
         stderr: result.stderr,
@@ -76,7 +115,8 @@ export class KaliEffectAdapter implements EffectAdapter {
       };
       return { execution_id, pending };
     } catch (err) {
-      this.last.set(execution_id, "failed");
+      // No evidence exists that the effect failed; a generic throw may happen
+      // after the container process started. Leave the query to the records.
       throw err;
     }
   }
@@ -90,7 +130,10 @@ export class KaliEffectAdapter implements EffectAdapter {
     this.n += 1;
     const execution_id = `kali_${invocationId}`;
     const opts = this.optsFor(invocationId);
+    const receiptEffect =
+      payload.kind === "playwright" || payload.kind === "browser" || payload.kind === "kali_write" || payload.op === "write";
     try {
+      let execCall = false;
       const result =
         payload.kind === "playwright" || payload.kind === "browser"
           ? await this.runtime.playwrightAsync(
@@ -109,16 +152,19 @@ export class KaliEffectAdapter implements EffectAdapter {
             )
           : payload.kind === "kali_write" || payload.op === "write"
             ? await this.runtime.writeWorkspaceAsync(opts, String(payload.path ?? ""), String(payload.content ?? ""), signal)
-            : await this.runtime.execAsync(opts, String(payload.bin ?? "nmap"), payload.args ?? [], {
+            : ((execCall = true),
+              await this.runtime.execAsync(opts, String(payload.bin ?? "nmap"), payload.args ?? [], {
                 url: payload.url,
                 redirects: payload.redirects,
                 timeout_ms: payload.timeout_ms,
                 executionId: execution_id,
                 background: shouldBackgroundKali(String(payload.bin ?? "nmap"), payload.timeout_ms),
                 signal,
-              });
-      const pending = Boolean((result as { pending?: boolean }).pending);
-      this.last.set(execution_id, pending ? "unknown" : result.code === 0 ? "completed" : "failed");
+              }));
+      let pending = execCall ? this.execPending(opts, execution_id, result) : isInFlight(result);
+      if (!pending && receiptEffect && (result.code !== 0 || !hasStructuredReceipt(result.stdout))) {
+        pending = true;
+      }
       (payload as KaliPayload & { _result?: unknown })._result = {
         stdout: result.stdout,
         stderr: result.stderr,
@@ -130,9 +176,32 @@ export class KaliEffectAdapter implements EffectAdapter {
       };
       return { execution_id, pending };
     } catch (err) {
-      this.last.set(execution_id, "failed");
+      // See send(): a generic throw is not evidence of failure.
       throw err;
     }
+  }
+
+  /** Suspicious kali exec results are checked once against the container end
+   *  record. A normal attached docker exec that returns code 0 with no host
+   *  error keeps the compatibility shortcut: it is treated as settled without
+   *  an extra end read. The real wrapper still writes its end record for
+   *  recovery; only failure/abort/unknown paths are forced in flight. */
+  private execPending(
+    opts: KaliStartOpts,
+    executionId: string,
+    result: {
+      stdout: string;
+      stderr: string;
+      code: number;
+      timedOut: boolean;
+      pending?: boolean;
+      aborted?: boolean;
+      spawnFailed?: boolean;
+    },
+  ): boolean {
+    if (isInFlight(result)) return true;
+    if (result.code === 0 && !looksLikeHostError(result.stderr)) return false;
+    return this.runtime.containerEndStatus(opts, executionId) == null;
   }
 
   describe(invocationId: string): ExecutionDescriptor {
@@ -141,83 +210,47 @@ export class KaliEffectAdapter implements EffectAdapter {
     return { handle: `kali_${invocationId}`, queryable: true, replaySafe: false };
   }
 
-  /** Evidence-grade query (H04 §6.4): a missing container or a missing exit
-   *  record is never proof of not_started. */
+  /** Evidence-grade query (C14): trusted in-container exit record, then a
+   *  bounded liveness probe, then the container state. Memory receipts are not
+   *  evidence; a missing container or record is never proof of not_started. */
   async queryEvidence(executionId: string): Promise<ExecutionEvidence> {
-    const mem = this.last.get(executionId);
-    if (mem === "completed") return { status: "completed", evidenceRef: "memory" };
-    if (mem === "failed") return { status: "failed", evidenceRef: "memory", effect: "possible" };
     try {
       const invId = executionId.startsWith("kali_") ? executionId.slice("kali_".length) : "";
-      if (invId) {
-        const opts = this.optsFor(invId);
-        const box = await this.runtime.inspectCampaignAsync(opts.campaignId);
-        const bg = await this.runtime.backgroundStatusAsync(opts, executionId);
-        const ref = `workspace:.rionext-ops/${executionId}`;
-        if (bg === "completed") {
-          this.last.set(executionId, "completed");
-          return { status: "completed", evidenceRef: ref };
-        }
-        if (bg === "failed") {
-          this.last.set(executionId, "failed");
-          // A nonzero exit says the command failed; it says nothing about the
-          // effects it produced before failing.
-          return { status: "failed", evidenceRef: ref, effect: "possible" };
-        }
-        if (box === "running") return { status: "running", evidenceRef: ref };
-        // container gone or exited, no exit record: the process state is
-        // unknowable from here — never downgrade this to not_started.
-        return { status: "unknown", reason: `container_${box}_no_exit_record` };
+      if (!invId) return { status: "unknown", reason: "no_record" };
+      const opts = this.optsFor(invId);
+      const ev = await this.runtime.queryExecution(opts, executionId);
+      if (ev.status === "completed") return { status: "completed", evidenceRef: ev.evidenceRef ?? "container_end" };
+      if (ev.status === "failed") {
+        // A nonzero exit says the command failed; it says nothing about the
+        // effects it produced before failing.
+        return { status: "failed", evidenceRef: ev.evidenceRef ?? "container_end", effect: "possible" };
       }
+      if (ev.status === "running") return { status: "running", evidenceRef: ev.evidenceRef ?? "probe" };
+      return { status: "unknown", reason: ev.reason ?? "unknown" };
     } catch (err) {
       return { status: "unknown", reason: `query_error:${err instanceof Error ? err.message : String(err)}` };
     }
-    return { status: "unknown", reason: "no_record" };
   }
 
   query(executionId: string): "unknown" | "completed" | "failed" {
-    const mem = this.last.get(executionId);
-    if (mem === "completed" || mem === "failed") return mem;
     try {
       const invId = executionId.startsWith("kali_") ? executionId.slice("kali_".length) : "";
-      if (invId) {
-        const opts = this.optsFor(invId);
-        const bg = this.runtime.backgroundStatus(opts, executionId);
-        if (bg === "completed" || bg === "failed") {
-          this.last.set(executionId, bg);
-          return bg;
-        }
-        const box = this.runtime.inspectCampaign(opts.campaignId);
-        if (box === "missing" || box === "exited") return "failed";
-        return "unknown";
-      }
+      if (invId) return this.runtime.backgroundStatus(this.optsFor(invId), executionId);
     } catch {
       // invocation missing after restart
     }
-    return mem ?? "unknown";
+    return "unknown";
   }
 
   /** Same as query but without spawnSync on the polling path. */
   async queryAsync(executionId: string): Promise<"unknown" | "completed" | "failed"> {
-    const mem = this.last.get(executionId);
-    if (mem === "completed" || mem === "failed") return mem;
     try {
       const invId = executionId.startsWith("kali_") ? executionId.slice("kali_".length) : "";
-      if (invId) {
-        const opts = this.optsFor(invId);
-        const bg = await this.runtime.backgroundStatusAsync(opts, executionId);
-        if (bg === "completed" || bg === "failed") {
-          this.last.set(executionId, bg);
-          return bg;
-        }
-        const box = await this.runtime.inspectCampaignAsync(opts.campaignId);
-        if (box === "missing" || box === "exited") return "failed";
-        return "unknown";
-      }
+      if (invId) return await this.runtime.backgroundStatusAsync(this.optsFor(invId), executionId);
     } catch {
       // invocation missing after restart
     }
-    return mem ?? "unknown";
+    return "unknown";
   }
 
   sendCount(): number {

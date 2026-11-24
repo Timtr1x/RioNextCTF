@@ -49,6 +49,11 @@ export interface KaliStartOpts {
   capabilities?: ToolCapability[];
   /** Per-run private working directory under the campaign root (C4). */
   runId?: string;
+  /** Controller generation / run fence when the caller has them (C14). */
+  controllerGeneration?: number | null;
+  fence?: number | null;
+  /** Grace between TERM and KILL during cancellation; tests inject a small value. */
+  cancelGraceMs?: number;
   shared?: KaliSharedSpec;
   /** Container resource overrides; defaults come from DEFAULT_KALI_LIMITS. */
   limits?: { memory?: string; cpus?: string };
@@ -577,48 +582,35 @@ export class KaliRuntime {
     }
     const capSec = Math.ceil((extra?.timeout_ms ?? DEFAULT_KALI_LIMITS.maxRuntimeMs) / 1000);
     runDirHost(opts);
-    // Persistent execution record + in-container pid marker (H04 §6.5): the
-    // foreground path is recoverable too, and cancellation can find and stop
-    // exactly this invocation's process group.
     const executionId = extra?.executionId ?? `kali_${opts.campaignId}_${Date.now()}`;
     const files = opFiles(opts.workspaceHost, executionId, containerRootOf(opts));
-    const record: ExecRecord = {
-      execution_id: executionId,
-      container: spec.name,
-      container_id: (await this.inspectContainerIdAsync(spec.name)) ?? undefined,
-      run_id: opts.runId ?? null,
-      argv_preview: [bin, ...args].slice(0, 12),
-      phase: "started",
-      started_at: new Date().toISOString(),
-    };
-    writeExecRecord(files.json, record);
-    const quoted = [bin, ...args].map(shQuote).join(" ");
-    // RIONEXT_EXEC marks the whole process group's environment, so cancel can
-    // prove identity from /proc/<pid>/environ even after `exec` swaps the image.
-    const argv = ["exec", "-w", runRootOf(opts), spec.name, "sh", "-c", `echo $$ > ${shQuote(files.containerPid)}; exec env RIONEXT_EXEC=${shQuote(executionId)} timeout ${capSec} ${quoted}`];
-    const result = await this.docker.runAsync(argv, {
+    const containerId = await this.inspectContainerIdAsync(spec.name);
+    const intent = this.prepareExecution(opts, spec.name, containerId, bin, args, executionId, files, capSec, false);
+    const result = await this.docker.runAsync(["exec", "-w", runRootOf(opts), spec.name, "sh", files.containerSh], {
       timeoutMs: (extra?.timeout_ms ?? DEFAULT_KALI_LIMITS.maxRuntimeMs) + 5_000,
       maxBytes: DEFAULT_KALI_LIMITS.maxOutputBytes,
       signal: extra?.signal,
     });
-    let cancelOutcome: string | null = null;
-    if (extra?.signal?.aborted) {
+    const hostSideAborted = Boolean(extra?.signal?.aborted || result.aborted);
+    if (hostSideAborted) {
       // Killing the host docker client does not stop the in-container process.
       // Terminate the process group by its persisted marker and confirm.
-      cancelOutcome = await this.cancelExecution(opts, executionId).catch(() => "unknown");
+      await this.cancelExecution(opts, executionId).catch(() => "unknown");
     }
     const truncated =
       result.stdout.length >= DEFAULT_KALI_LIMITS.maxOutputBytes ||
       result.stderr.length >= DEFAULT_KALI_LIMITS.maxOutputBytes;
-    // The in-container `timeout` wrapper already reaped this invocation's
-    // process. Never kill the container here: sibling runs share it (C4).
-    if (cancelOutcome !== "unknown") {
-      // A confirmed (or never-requested) termination may end the record; an
-      // unknown container state must not be written as ended (P1-05).
-      const latest = readExecRecord(files.json) ?? record;
-      writeExecRecord(files.json, { ...latest, phase: "ended", code: result.code, timed_out: result.timedOut, ended_at: new Date().toISOString() });
-    }
-    const out = { ...result, truncated, container: spec.name };
+    // Only the in-container wrapper writes a terminal end fact. The host never
+    // projects an ended record, even for a normal attached exit.
+    void intent;
+    const out = {
+      ...result,
+      truncated,
+      container: spec.name,
+      // The host signal was aborted: even a normal-looking CLI exit must stay
+      // in flight for evidence/recovery.
+      ...(hostSideAborted ? { aborted: true } : {}),
+    };
     this.last.set(opts.runId ?? opts.campaignId, out);
     return out;
   }
@@ -788,37 +780,37 @@ export class KaliRuntime {
     timeoutMs?: number,
     signal?: AbortSignal,
   ): Promise<DockerExecResult & { truncated: boolean; container: string; pending: boolean }> {
-    const files = opFiles(opts.workspaceHost, executionId, containerRootOf(opts));
-    mkdirSync(dirname(files.sh), { recursive: true });
-    const capSec = Math.ceil((timeoutMs ?? DEFAULT_KALI_LIMITS.maxBackgroundRuntimeMs) / 1000);
-    const quoted = [bin, ...args].map(shQuote).join(" ");
-    const script = [
-      "#!/bin/sh",
-      "set +e",
-      `echo $$ > ${shQuote(files.containerPid)}`,
-      `export RIONEXT_EXEC=${shQuote(executionId)}`,
-      `timeout ${capSec} ${quoted} > ${shQuote(files.containerOut)} 2> ${shQuote(files.containerErr)}`,
-      `echo $? > ${shQuote(files.containerExit)}`,
-      "",
-    ].join("\n");
-    writeFileSync(files.sh, script, { encoding: "utf8" });
-    const record: ExecRecord = {
-      execution_id: executionId,
-      container,
-      container_id: (await this.inspectContainerIdAsync(container)) ?? undefined,
-      run_id: opts.runId ?? null,
-      argv_preview: [bin, ...args].slice(0, 12),
-      phase: "started",
-      started_at: new Date().toISOString(),
-    };
-    writeExecRecord(files.json, record);
     runDirHost(opts);
+    const files = opFiles(opts.workspaceHost, executionId, containerRootOf(opts));
+    const capSec = Math.ceil((timeoutMs ?? DEFAULT_KALI_LIMITS.maxBackgroundRuntimeMs) / 1000);
+    const containerId = await this.inspectContainerIdAsync(container);
+    this.prepareExecution(opts, container, containerId, bin, args, executionId, files, capSec, true);
     const started = await this.docker.runAsync(["exec", "-d", "-w", runRootOf(opts), container, "sh", files.containerSh], {
       timeoutMs: 15_000,
       signal,
     });
     if (started.code !== 0) {
-      throw new DomainError("kali_start", started.stderr || "background exec failed", "protocol_error");
+      // A host CLI failure is not proof that the container process never
+      // started. Query/cancel once; only a confirmed-dead outcome is a known
+      // failure. An unknown outcome stays in flight for recovery.
+      const outcome = await this.cancelExecution(opts, executionId).catch(() => "unknown" as const);
+      // Only a confirmed-dead container proves this launch cannot be running.
+      // already_done means a trusted container end exists: recovery must read
+      // that end instead of turning the host error into protocol_error.
+      if (outcome === "confirmed") {
+        throw new DomainError("kali_start", started.stderr || "background exec failed", "protocol_error");
+      }
+      const inFlight = {
+        stdout: JSON.stringify({ pending: true, execution_id: executionId, path: files.containerOut, uncertain: true }),
+        stderr: started.stderr || "background exec failed; state unknown",
+        code: started.code,
+        timedOut: started.timedOut,
+        truncated: false,
+        container,
+        pending: true as const,
+      };
+      this.last.set(opts.runId ?? opts.campaignId, inFlight);
+      return inFlight;
     }
     if (signal?.aborted) {
       await this.cancelExecution(opts, executionId).catch(() => "unknown" as const);
@@ -859,7 +851,12 @@ export class KaliRuntime {
     const truncated =
       result.stdout.length >= DEFAULT_KALI_LIMITS.maxOutputBytes ||
       result.stderr.length >= DEFAULT_KALI_LIMITS.maxOutputBytes;
-    const out = { ...result, truncated, container: spec.name };
+    const out = {
+      ...result,
+      truncated,
+      container: spec.name,
+      ...(signal?.aborted ? { aborted: true } : {}),
+    };
     this.last.set(opts.runId ?? opts.campaignId, out);
     return out;
   }
@@ -914,29 +911,16 @@ export class KaliRuntime {
     runDirHost(opts);
     const executionId = extra?.executionId ?? `kali_${opts.campaignId}_${Date.now()}`;
     const files = opFiles(opts.workspaceHost, executionId, containerRootOf(opts));
-    const record: ExecRecord = {
-      execution_id: executionId,
-      container: spec.name,
-      container_id: this.inspectContainerIdSync(spec.name) ?? undefined,
-      run_id: opts.runId ?? null,
-      argv_preview: [bin, ...args].slice(0, 12),
-      phase: "started",
-      started_at: new Date().toISOString(),
-    };
-    writeExecRecord(files.json, record);
-    const quoted = [bin, ...args].map(shQuote).join(" ");
-    const argv = ["exec", "-w", runRootOf(opts), spec.name, "sh", "-c", `echo $$ > ${shQuote(files.containerPid)}; exec env RIONEXT_EXEC=${shQuote(executionId)} timeout ${capSec} ${quoted}`];
-    const result = this.docker.run(argv, {
+    const containerId = this.inspectContainerIdSync(spec.name);
+    const intent = this.prepareExecution(opts, spec.name, containerId, bin, args, executionId, files, capSec, false);
+    const result = this.docker.run(["exec", "-w", runRootOf(opts), spec.name, "sh", files.containerSh], {
       timeoutMs: (extra?.timeout_ms ?? DEFAULT_KALI_LIMITS.maxRuntimeMs) + 5_000,
       maxBytes: DEFAULT_KALI_LIMITS.maxOutputBytes,
     });
     const truncated =
       result.stdout.length >= DEFAULT_KALI_LIMITS.maxOutputBytes ||
       result.stderr.length >= DEFAULT_KALI_LIMITS.maxOutputBytes;
-    // The in-container `timeout` wrapper already reaped this invocation's
-    // process. Never kill the container here: sibling runs share it (C4).
-    const latestSync = readExecRecord(files.json) ?? record;
-    writeExecRecord(files.json, { ...latestSync, phase: "ended", code: result.code, timed_out: result.timedOut, ended_at: new Date().toISOString() });
+    void intent; // host-side results never become terminal records
     const out = { ...result, truncated, container: spec.name };
     this.last.set(opts.runId ?? opts.campaignId, out);
     return out;
@@ -947,106 +931,535 @@ export class KaliRuntime {
     executionId: string,
   ): DockerExecResult & { truncated: boolean; container: string; pending?: boolean } {
     const files = opFiles(opts.workspaceHost, executionId, containerRootOf(opts));
+    const container = containerOf(opts);
+    const bundle = readExecutionBundle(files, executionId, container);
     const stdout = existsSync(files.out) ? readFileSync(files.out, "utf8") : "";
     const stderr = existsSync(files.err) ? readFileSync(files.err, "utf8") : "";
-    const codeRaw = existsSync(files.exit) ? Number(readFileSync(files.exit, "utf8").trim()) : 1;
-    const code = Number.isFinite(codeRaw) ? codeRaw : 1;
+    const end = trustedEndRecord(bundle, executionId, container);
+    // The returned code is only a display/ingest value. It never writes an end
+    // record: with no container end the execution stays non-terminal.
+    const code = end?.code ?? bundle.exitRaw ?? 1;
     const truncated =
       stdout.length >= DEFAULT_KALI_LIMITS.maxOutputBytes || stderr.length >= DEFAULT_KALI_LIMITS.maxOutputBytes;
     const out = {
       stdout: stdout.slice(0, DEFAULT_KALI_LIMITS.maxOutputBytes),
       stderr: stderr.slice(0, DEFAULT_KALI_LIMITS.maxOutputBytes),
       code,
-      timedOut: code === 124,
+      timedOut: code === 124 || code === 137,
       truncated,
-      container: opts.shared?.name ?? containerName(opts.campaignId),
+      container,
       pending: false,
     };
-    const record = readExecRecord(files.json);
-    if (record) {
-      writeExecRecord(files.json, { ...record, phase: "ended", code, timed_out: code === 124, ended_at: new Date().toISOString() });
-    }
     this.last.set(opts.runId ?? opts.campaignId, out);
     return out;
   }
 
   backgroundStatus(opts: KaliStartOpts, executionId: string): "unknown" | "completed" | "failed" {
     const files = opFiles(opts.workspaceHost, executionId, containerRootOf(opts));
-    if (existsSync(files.exit)) {
-      const code = Number(readFileSync(files.exit, "utf8").trim());
-      return code === 0 ? "completed" : "failed";
-    }
-    const record = readExecRecord(files.json);
-    if (record?.phase === "ended") return record.code === 0 ? "completed" : "failed";
-    // A missing/exited container is NOT proof of failure (P1-05): the process
-    // state is unknowable without an exit record.
-    return "unknown";
+    const container = containerOf(opts);
+    const bundle = readExecutionBundle(files, executionId, container);
+    return exitStatus(bundle, executionId, container);
   }
 
   /** Polling-friendly variant: fs.promises and runAsync, no spawnSync. The
    *  persistent exec record covers foreground commands, whose exit never
-   *  writes an .exit file (E15). */
+   *  writes an .exit file (E15). A container that is merely running is never
+   *  evidence that this invocation completed or failed. */
   async backgroundStatusAsync(opts: KaliStartOpts, executionId: string): Promise<"unknown" | "completed" | "failed"> {
     const files = opFiles(opts.workspaceHost, executionId, containerRootOf(opts));
-    if (existsSync(files.exit)) {
-      const { readFile } = await import("node:fs/promises");
-      const code = Number((await readFile(files.exit, "utf8")).trim());
-      return code === 0 ? "completed" : "failed";
-    }
-    const record = readExecRecord(files.json);
-    if (record?.phase === "ended") return record.code === 0 ? "completed" : "failed";
-    return "unknown";
+    const container = containerOf(opts);
+    const bundle = readExecutionBundle(files, executionId, container);
+    return exitStatus(bundle, executionId, container);
+  }
+
+  /** Cheap terminal check used by the send layer: reads only the trusted
+   *  in-container end record (no Docker call, no probe). */
+  containerEndStatus(opts: KaliStartOpts, executionId: string): "completed" | "failed" | null {
+    const container = containerOf(opts);
+    const files = opFiles(opts.workspaceHost, executionId, containerRootOf(opts));
+    const bundle = readExecutionBundle(files, executionId, container);
+    const end = trustedEndRecord(bundle, executionId, container);
+    if (!end) return null;
+    return end.code === 0 ? "completed" : "failed";
   }
 
   /**
-   * Cancel exactly one invocation's in-container process group (H04 §6.10).
-   * Identity is checked against the persistent record (container name AND, when
-   * recorded, the container ID — a reused name never matches) and the pid
-   * marker's environment before anything is signaled (E16). Only an explicit
-   * positive probe confirms termination: a Docker error, empty output, or an
-   * identity mismatch is always "unknown" (P1-05), and an unknown cancel never
-   * lets the caller write the record as ended.
+   * Evidence-grade query (C14): a trusted in-container exit record first, then
+   * a bounded liveness probe, then the container state. "The container is
+   * running" never proves this invocation is running; a missing container or
+   * a missing record is never proof of not_started.
+   */
+  async queryExecution(opts: KaliStartOpts, executionId: string): Promise<KaliExecutionEvidence> {
+    const container = containerOf(opts);
+    const files = opFiles(opts.workspaceHost, executionId, containerRootOf(opts));
+    try {
+      const bundle = readExecutionBundle(files, executionId, container);
+      const end = trustedEndRecord(bundle, executionId, container);
+      if (end) return terminalEvidence(end.code!, files.end, end, container);
+
+      const state = await this.inspectContainerStateAsync(container);
+      if (state.state === "unknown") return { status: "unknown", reason: `container_state_unknown:${state.reason}` };
+      const identity = identityContainerId(bundle, executionId, container);
+      if (identity.conflict) return { status: "unknown", reason: "container_identity_conflict" };
+      if (state.state !== "missing" && identity.id) {
+        const id = await this.inspectContainerIdStrictAsync(container);
+        if (id.kind === "unknown") return { status: "unknown", reason: `container_id_unknown:${id.reason}` };
+        if (id.kind === "missing") return { status: "unknown", reason: "container_missing_after_state" };
+        if (id.id !== identity.id) return { status: "unknown", reason: "container_name_reused" };
+      }
+      if (state.state !== "running") return { status: "unknown", reason: `container_${state.state}_no_exit_record` };
+
+      const pid = bundle.start?.pid ?? readNumberFile(files.pid);
+      const pgid = bundle.start?.pgid ?? readNumberFile(files.pgid);
+      const probe = await this.probeExecutionAsync(container, executionId, pid, pgid, containerRootOf(opts));
+      if (probe.kind === "alive" || probe.kind === "descendant") {
+        return {
+          status: "running",
+          evidenceRef: existsSync(files.start) ? files.start : existsSync(files.intent) ? files.intent : files.pid,
+          container,
+          ...(probe.pid ? { pid: probe.pid } : {}),
+          ...(probe.pgid ? { pgid: probe.pgid } : {}),
+        };
+      }
+      if (probe.kind === "dead") return { status: "unknown", reason: "process_gone_no_exit_record", container };
+      if (probe.kind === "no_marker") return { status: "unknown", reason: "no_start_confirmation", container };
+      if (probe.kind === "unknown") return { status: "unknown", reason: `probe_${probe.reason}`, container };
+      return { status: "unknown", reason: "probe_unknown", container };
+    } catch (err) {
+      return { status: "unknown", reason: `query_error:${err instanceof Error ? err.message : String(err)}` };
+    }
+  }
+
+  /**
+   * Cancel exactly one invocation's in-container process group (C14):
+   * identity -> TERM group -> bounded grace -> KILL group -> reliable recheck.
+   * A failed/empty probe, an identity mismatch, pid reuse, or an unconfirmed
+   * descendant is always "unknown" and never writes an ended record. Host
+   * docker CLI exit codes and aborts prove nothing about the container.
    */
   async cancelExecution(opts: KaliStartOpts, executionId: string): Promise<"confirmed" | "already_done" | "unknown"> {
+    const container = containerOf(opts);
     const files = opFiles(opts.workspaceHost, executionId, containerRootOf(opts));
-    const record = readExecRecord(files.json);
-    if (record?.phase === "ended") return "already_done";
-    const container = opts.shared?.name ?? containerName(opts.campaignId);
-    if (record && record.container !== container) return "unknown"; // identity mismatch: refuse to touch
-    if (record) {
-      writeExecRecord(files.json, { ...record, cancel_requested: true });
-    }
-    if (record?.container_id) {
-      const currentId = await this.inspectContainerIdAsync(container);
-      if (currentId == null || currentId !== record.container_id) return "unknown"; // name reused or inspect failed
-    }
-    const box = await this.inspectNameAsync(container);
-    if (box !== "running") {
-      // A stopped container has no live processes: positive confirmation.
-      if (record) writeExecRecord(files.json, { ...record, cancel_requested: true, cancel_confirmed: true });
-      return "confirmed";
-    }
-    const probeCmd = `if [ -f ${shQuote(files.containerPid)} ]; then P=$(cat ${shQuote(files.containerPid)}); if kill -0 "$P" 2>/dev/null && cat /proc/$P/environ 2>/dev/null | tr '\\0' '\\n' | grep -q "RIONEXT_EXEC=${executionId}"; then echo alive; else echo dead; fi; else echo dead; fi`;
-    const probe = await this.docker.runAsync(["exec", container, "sh", "-c", probeCmd], { timeoutMs: 8_000 });
-    const probeOut = probe.stdout.trim();
-    if (probe.code !== 0 || (probeOut !== "alive" && probeOut !== "dead")) {
-      // The probe itself failed: nothing is proven either way.
+    const bundle = readExecutionBundle(files, executionId, container);
+    const end = trustedEndRecord(bundle, executionId, container);
+    if (end) return "already_done";
+    const unknown = (): "unknown" => {
+      this.clearCancelConfirmation(files);
       return "unknown";
+    };
+    for (const rec of [bundle.intent, bundle.start, bundle.legacy, bundle.cancel]) {
+      if (rec && rec.container && rec.container !== container) return unknown();
     }
-    if (probeOut === "dead") {
-      if (record) writeExecRecord(files.json, { ...record, cancel_requested: true, cancel_confirmed: true });
+    const recordedIds = new Set(
+      [bundle.start, bundle.intent, bundle.legacy, bundle.cancel]
+        .map((r) => r?.container_id)
+        .filter((id): id is string => typeof id === "string" && id.length > 0),
+    );
+    if (recordedIds.size > 1) return unknown(); // contradictory identity
+    const expectedId = recordedIds.size === 1 ? [...recordedIds][0]! : null;
+    const hasRecord = Boolean(bundle.intent || bundle.start || bundle.legacy || bundle.cancel);
+
+    const state = await this.inspectContainerStateAsync(container);
+    if (state.state === "unknown") return unknown();
+    if (state.state === "missing") {
+      this.writeCancelState(opts, files, bundle, executionId, true);
+      return "confirmed"; // no container, so no live in-container process
+    }
+    const currentId = await this.inspectContainerIdStrictAsync(container);
+    if (currentId.kind === "unknown") return unknown();
+    if (currentId.kind === "missing") {
+      this.writeCancelState(opts, files, bundle, executionId, true);
       return "confirmed";
     }
-    const kill = await this.docker.runAsync(
-      ["exec", container, "sh", "-c", `P=$(cat ${shQuote(files.containerPid)}); kill -TERM -"$P" 2>/dev/null || kill -TERM "$P"`],
-      { timeoutMs: 8_000 },
+    if (expectedId && currentId.id !== expectedId) return unknown(); // name reused
+    if (state.state === "exited") {
+      this.writeCancelState(opts, files, bundle, executionId, true);
+      return "confirmed"; // stopped container has no live processes
+    }
+    // A record without a container id is not strong identity. With no record
+    // at all, issue the bounded marker query anyway; never signal blind.
+    if (hasRecord && !expectedId) return unknown();
+
+    let pid = bundle.start?.pid ?? readNumberFile(files.pid) ?? undefined;
+    let pgid = bundle.start?.pgid ?? readNumberFile(files.pgid) ?? undefined;
+    this.writeCancelState(opts, files, bundle, executionId, false);
+
+    let probe = await this.probeExecutionAsync(container, executionId, pid ?? null, pgid ?? null, containerRootOf(opts));
+    if (probe.kind === "dead") {
+      this.writeCancelState(opts, files, bundle, executionId, true);
+      return "confirmed";
+    }
+    if (probe.kind !== "alive" && probe.kind !== "descendant") return unknown();
+    // The probe may have found a descendant in a different process group (or
+    // the marker process itself). Signal exactly what the probe attributed to
+    // this invocation; the recorded group is only the fallback target.
+    pid = probe.pid ?? pid;
+    pgid = probe.pgid ?? pgid;
+
+    const grace = cancelGraceMs(opts);
+    // TERM the process group, then re-check. A host docker exit code here is
+    // never evidence; only the probe is.
+    await this.signalExecutionAsync(container, executionId, pid ?? null, pgid ?? null, "TERM");
+    await delay(grace);
+    probe = await this.probeExecutionAsync(container, executionId, pid ?? null, pgid ?? null, containerRootOf(opts));
+    if (probe.kind === "dead") {
+      this.writeCancelState(opts, files, bundle, executionId, true);
+      return "confirmed";
+    }
+    if (probe.kind !== "alive" && probe.kind !== "descendant") return unknown();
+    pid = probe.pid ?? pid;
+    pgid = probe.pgid ?? pgid;
+
+    // TERM was not enough (or was not observable): escalate to KILL, then
+    // require a reliable dead probe before confirming.
+    await this.signalExecutionAsync(container, executionId, pid ?? null, pgid ?? null, "KILL");
+    await delay(grace);
+    probe = await this.probeExecutionAsync(container, executionId, pid ?? null, pgid ?? null, containerRootOf(opts));
+    if (probe.kind === "dead") {
+      this.writeCancelState(opts, files, bundle, executionId, true);
+      return "confirmed";
+    }
+    return unknown();
+  }
+
+  /** Synchronous cancellation for the legacy sync exec paths. Same decision
+   *  table as cancelExecution: identity -> TERM -> grace -> KILL -> probe. */
+  cancelExecutionSync(opts: KaliStartOpts, executionId: string): "confirmed" | "already_done" | "unknown" {
+    const container = containerOf(opts);
+    const files = opFiles(opts.workspaceHost, executionId, containerRootOf(opts));
+    const bundle = readExecutionBundle(files, executionId, container);
+    const end = trustedEndRecord(bundle, executionId, container);
+    if (end) return "already_done";
+    const unknown = (): "unknown" => {
+      this.clearCancelConfirmation(files);
+      return "unknown";
+    };
+    for (const rec of [bundle.intent, bundle.start, bundle.legacy, bundle.cancel]) {
+      if (rec && rec.container && rec.container !== container) return unknown();
+    }
+    const recordedIds = new Set(
+      [bundle.start, bundle.intent, bundle.legacy, bundle.cancel]
+        .map((r) => r?.container_id)
+        .filter((id): id is string => typeof id === "string" && id.length > 0),
     );
-    if (kill.code !== 0) return "unknown";
-    const recheck = await this.docker.runAsync(["exec", container, "sh", "-c", probeCmd], { timeoutMs: 8_000 });
-    const recheckOut = recheck.stdout.trim();
-    const dead = recheck.code === 0 && recheckOut === "dead";
-    if (dead && record) writeExecRecord(files.json, { ...record, cancel_requested: true, cancel_confirmed: true });
-    return dead ? "confirmed" : "unknown";
+    if (recordedIds.size > 1) return unknown();
+    const expectedId = recordedIds.size === 1 ? [...recordedIds][0]! : null;
+    const hasRecord = Boolean(bundle.intent || bundle.start || bundle.legacy || bundle.cancel);
+
+    const state = this.inspectContainerStateStrictSync(container);
+    if (state.state === "unknown") return unknown();
+    if (state.state === "missing") {
+      this.writeCancelState(opts, files, bundle, executionId, true);
+      return "confirmed";
+    }
+    const currentId = this.inspectContainerIdStrictSync(container);
+    if (currentId.kind === "unknown") return unknown();
+    if (currentId.kind === "missing") {
+      this.writeCancelState(opts, files, bundle, executionId, true);
+      return "confirmed";
+    }
+    if (expectedId && currentId.id !== expectedId) return unknown();
+    if (state.state === "exited") {
+      this.writeCancelState(opts, files, bundle, executionId, true);
+      return "confirmed";
+    }
+    if (hasRecord && !expectedId) return unknown();
+
+    let pid = bundle.start?.pid ?? readNumberFile(files.pid) ?? undefined;
+    let pgid = bundle.start?.pgid ?? readNumberFile(files.pgid) ?? undefined;
+    this.writeCancelState(opts, files, bundle, executionId, false);
+
+    let probe = this.probeExecutionSync(container, executionId, pid ?? null, pgid ?? null, containerRootOf(opts));
+    if (probe.kind === "dead") {
+      this.writeCancelState(opts, files, bundle, executionId, true);
+      return "confirmed";
+    }
+    if (probe.kind !== "alive" && probe.kind !== "descendant") return unknown();
+    pid = probe.pid ?? pid;
+    pgid = probe.pgid ?? pgid;
+
+    const grace = cancelGraceMs(opts);
+    this.signalExecutionSync(container, executionId, pid ?? null, pgid ?? null, "TERM");
+    sleepSync(grace);
+    probe = this.probeExecutionSync(container, executionId, pid ?? null, pgid ?? null, containerRootOf(opts));
+    if (probe.kind === "dead") {
+      this.writeCancelState(opts, files, bundle, executionId, true);
+      return "confirmed";
+    }
+    if (probe.kind !== "alive" && probe.kind !== "descendant") return unknown();
+    pid = probe.pid ?? pid;
+    pgid = probe.pgid ?? pgid;
+
+    this.signalExecutionSync(container, executionId, pid ?? null, pgid ?? null, "KILL");
+    sleepSync(grace);
+    probe = this.probeExecutionSync(container, executionId, pid ?? null, pgid ?? null, containerRootOf(opts));
+    if (probe.kind === "dead") {
+      this.writeCancelState(opts, files, bundle, executionId, true);
+      return "confirmed";
+    }
+    return unknown();
+  }
+
+  private probeExecutionSync(
+    container: string,
+    executionId: string,
+    pid: number | null,
+    pgid: number | null,
+    containerRoot: string,
+  ): ProbeResult {
+    const files = opFiles("", executionId, containerRoot);
+    const cmd = probeCommand(executionId, pid, pgid, files.containerPid, files.containerPgid);
+    try {
+      return parseProbeResult(this.docker.run(["exec", container, "sh", "-c", cmd], { timeoutMs: 8_000 }));
+    } catch (err) {
+      return { kind: "unknown", reason: `probe_error:${err instanceof Error ? err.message : String(err)}` };
+    }
+  }
+
+  private signalExecutionSync(
+    container: string,
+    executionId: string,
+    pid: number | null,
+    pgid: number | null,
+    signal: "TERM" | "KILL",
+  ): boolean {
+    const cmd = signalCommand(executionId, pid, pgid, signal);
+    try {
+      const r = this.docker.run(["exec", container, "sh", "-c", cmd], { timeoutMs: 8_000 });
+      return r.code === 0 && /(?:group|pid|marker)_sent/.test(r.stdout);
+    } catch {
+      return false;
+    }
+  }
+
+  private inspectContainerStateStrictSync(
+    name: string,
+  ): { state: "running" | "exited" | "missing" | "unknown"; reason?: string } {
+    let r: DockerExecResult;
+    try {
+      r = this.docker.run(["inspect", "-f", "{{.State.Running}}", name], { timeoutMs: 5_000 });
+    } catch (err) {
+      return { state: "unknown", reason: `inspect_error:${err instanceof Error ? err.message : String(err)}` };
+    }
+    if (r.code === 0) {
+      const out = r.stdout.trim();
+      if (out === "true") return { state: "running" };
+      if (out === "false") return { state: "exited" };
+      return { state: "unknown", reason: `unexpected_output:${out}` };
+    }
+    if (isMissingDockerObject(r.stderr)) return { state: "missing" };
+    return { state: "unknown", reason: `inspect_failed:${r.stderr.trim() || `code_${r.code}`}` };
+  }
+
+  private inspectContainerIdStrictSync(
+    name: string,
+  ): { kind: "id"; id: string } | { kind: "missing" } | { kind: "unknown"; reason: string } {
+    let r: DockerExecResult;
+    try {
+      r = this.docker.run(["inspect", "-f", "{{.Id}}", name], { timeoutMs: 5_000 });
+    } catch (err) {
+      return { kind: "unknown", reason: `inspect_error:${err instanceof Error ? err.message : String(err)}` };
+    }
+    if (r.code === 0) {
+      const id = r.stdout.trim();
+      return id ? { kind: "id", id } : { kind: "unknown", reason: "empty_container_id" };
+    }
+    if (isMissingDockerObject(r.stderr)) return { kind: "missing" };
+    return { kind: "unknown", reason: `inspect_failed:${r.stderr.trim() || `code_${r.code}`}` };
+  }
+
+  /** A failed attempt must not leave a stale cancel_confirmed=true visible. */
+  private clearCancelConfirmation(files: ReturnType<typeof opFiles>): void {
+    const now = new Date().toISOString();
+    const cancel = readExecRecord(files.cancel);
+    if (cancel) writeExecRecord(files.cancel, { ...cancel, cancel_confirmed: false, cancel_updated_at: now });
+    const legacy = readExecRecord(files.json);
+    if (legacy && legacy.phase !== "ended" && legacy.cancel_confirmed) {
+      writeExecRecord(files.json, { ...legacy, cancel_confirmed: false });
+    }
+  }
+
+  /** Host-side launch intent + the single generated container wrapper used by
+   *  foreground and background execution. The wrapper owns start/end facts. */
+  private prepareExecution(
+    opts: KaliStartOpts,
+    container: string,
+    containerId: string | null,
+    bin: string,
+    args: string[],
+    executionId: string,
+    files: ReturnType<typeof opFiles>,
+    capSec: number,
+    background: boolean,
+  ): ExecRecord {
+    const startedAt = new Date().toISOString();
+    const killAfterSec = watchdogKillAfterSec(capSec);
+    const intent: ExecRecord = {
+      format_version: EXEC_RECORD_FORMAT_VERSION,
+      execution_id: executionId,
+      phase: "intent",
+      source: "host",
+      container,
+      ...(containerId ? { container_id: containerId } : {}),
+      campaign_id: opts.campaignId,
+      run_id: opts.runId ?? null,
+      controller_generation: opts.controllerGeneration ?? null,
+      fence: opts.fence ?? null,
+      argv_preview: [bin, ...args].slice(0, 12),
+      watchdog: { timeout_sec: capSec, kill_after_sec: killAfterSec },
+      started_at: startedAt,
+    };
+    writeExecRecord(files.intent, intent);
+    const legacy = readExecRecord(files.json);
+    if (legacy?.phase !== "ended") {
+      // Old readers expect the legacy record to exist right after launch.
+      writeExecRecord(files.json, { ...intent, phase: "started" });
+    }
+    mkdirSync(dirname(files.sh), { recursive: true });
+    writeFileSync(
+      files.sh,
+      buildExecWrapper({
+        executionId,
+        container,
+        containerId,
+        campaignId: opts.campaignId,
+        runId: opts.runId ?? null,
+        controllerGeneration: opts.controllerGeneration ?? null,
+        fence: opts.fence ?? null,
+        background,
+        capSec,
+        killAfterSec,
+        argvPreview: [bin, ...args].slice(0, 12),
+        command: [bin, ...args].map(shQuote).join(" "),
+        files,
+      }),
+      { encoding: "utf8" },
+    );
+    return intent;
+  }
+
+  private writeCancelState(
+    opts: KaliStartOpts,
+    files: ReturnType<typeof opFiles>,
+    bundle: ExecutionBundle,
+    executionId: string,
+    confirmed: boolean,
+  ): void {
+    const now = new Date().toISOString();
+    // Identity metadata only: never spread an old terminal phase, code, signal,
+    // timed_out, or cancel_confirmed from a previous attempt.
+    const base = bundle.start ?? bundle.intent ?? bundle.legacy;
+    const cancel: ExecRecord = {
+      format_version: EXEC_RECORD_FORMAT_VERSION,
+      execution_id: executionId,
+      phase: "cancelled",
+      source: "host",
+      container: base?.container ?? containerOf(opts),
+      ...(base?.container_id ? { container_id: base.container_id } : {}),
+      ...(base?.campaign_id ? { campaign_id: base.campaign_id } : {}),
+      run_id: base?.run_id ?? opts.runId ?? null,
+      controller_generation: base?.controller_generation ?? opts.controllerGeneration ?? null,
+      fence: base?.fence ?? opts.fence ?? null,
+      argv_preview: base?.argv_preview ?? [],
+      started_at: base?.started_at ?? now,
+      ...(base?.pid ? { pid: base.pid } : {}),
+      ...(base?.pgid ? { pgid: base.pgid } : {}),
+      ...(base?.watchdog ? { watchdog: base.watchdog } : {}),
+      cancel_requested: true,
+      cancel_confirmed: confirmed,
+      cancel_updated_at: now,
+    };
+    writeExecRecord(files.cancel, cancel);
+    const legacy = readExecRecord(files.json);
+    if (legacy && legacy.phase !== "ended") {
+      writeExecRecord(files.json, {
+        ...legacy,
+        cancel_requested: true,
+        cancel_confirmed: confirmed,
+      });
+    } else if (!legacy && base) {
+      // Keep old readers working, but only as a non-terminal projection.
+      writeExecRecord(files.json, {
+        ...base,
+        phase: "started",
+        cancel_requested: true,
+        cancel_confirmed: confirmed,
+      });
+    }
+  }
+
+  /** Probe one invocation's process group by pid marker + RIONEXT_EXEC env.
+   *  Empty output, a failed docker exec, a reused pid, or a live group whose
+   *  member cannot be tied to the invocation is always unknown. */
+  private async probeExecutionAsync(
+    container: string,
+    executionId: string,
+    pid: number | null,
+    pgid: number | null,
+    containerRoot: string,
+  ): Promise<ProbeResult> {
+    const files = opFiles("", executionId, containerRoot); // only container paths are used below
+    const cmd = probeCommand(executionId, pid, pgid, files.containerPid, files.containerPgid);
+    let r: DockerExecResult;
+    try {
+      r = await this.docker.runAsync(["exec", container, "sh", "-c", cmd], { timeoutMs: 8_000 });
+    } catch (err) {
+      return { kind: "unknown", reason: `probe_error:${err instanceof Error ? err.message : String(err)}` };
+    }
+    return parseProbeResult(r);
+  }
+
+  private async signalExecutionAsync(
+    container: string,
+    executionId: string,
+    pid: number | null,
+    pgid: number | null,
+    signal: "TERM" | "KILL",
+  ): Promise<boolean> {
+    const cmd = signalCommand(executionId, pid, pgid, signal);
+    try {
+      const r = await this.docker.runAsync(["exec", container, "sh", "-c", cmd], { timeoutMs: 8_000 });
+      return r.code === 0 && /(?:group|pid|marker)_sent/.test(r.stdout);
+    } catch {
+      // A thrown host call proves nothing; only the following probe can confirm.
+      return false;
+    }
+  }
+
+  private async inspectContainerStateAsync(
+    name: string,
+  ): Promise<{ state: "running" | "exited" | "missing" | "unknown"; reason?: string }> {
+    let r: DockerExecResult;
+    try {
+      r = await this.docker.runAsync(["inspect", "-f", "{{.State.Running}}", name], { timeoutMs: 5_000 });
+    } catch (err) {
+      return { state: "unknown", reason: `inspect_error:${err instanceof Error ? err.message : String(err)}` };
+    }
+    if (r.code === 0) {
+      const out = r.stdout.trim();
+      if (out === "true") return { state: "running" };
+      if (out === "false") return { state: "exited" };
+      return { state: "unknown", reason: `unexpected_output:${out}` };
+    }
+    if (isMissingDockerObject(r.stderr)) return { state: "missing" };
+    return { state: "unknown", reason: `inspect_failed:${r.stderr.trim() || `code_${r.code}`}` };
+  }
+
+  private async inspectContainerIdStrictAsync(
+    name: string,
+  ): Promise<{ kind: "id"; id: string } | { kind: "missing" } | { kind: "unknown"; reason: string }> {
+    let r: DockerExecResult;
+    try {
+      r = await this.docker.runAsync(["inspect", "-f", "{{.Id}}", name], { timeoutMs: 5_000 });
+    } catch (err) {
+      return { kind: "unknown", reason: `inspect_error:${err instanceof Error ? err.message : String(err)}` };
+    }
+    if (r.code === 0) {
+      const id = r.stdout.trim();
+      return id ? { kind: "id", id } : { kind: "unknown", reason: "empty_container_id" };
+    }
+    if (isMissingDockerObject(r.stderr)) return { kind: "missing" };
+    return { kind: "unknown", reason: `inspect_failed:${r.stderr.trim() || `code_${r.code}`}` };
   }
 
   private inspectContainerIdSync(name: string): string | null {
@@ -1081,35 +1494,40 @@ export class KaliRuntime {
     executionId: string,
     timeoutMs?: number,
   ): DockerExecResult & { truncated: boolean; container: string; pending: boolean } {
-    const files = opFiles(opts.workspaceHost, executionId, containerRootOf(opts));
-    mkdirSync(dirname(files.sh), { recursive: true });
-    const capSec = Math.ceil((timeoutMs ?? DEFAULT_KALI_LIMITS.maxBackgroundRuntimeMs) / 1000);
-    const quoted = [bin, ...args].map(shQuote).join(" ");
-    const script = [
-      "#!/bin/sh",
-      "set +e",
-      `echo $$ > ${shQuote(files.containerPid)}`,
-      `export RIONEXT_EXEC=${shQuote(executionId)}`,
-      `timeout ${capSec} ${quoted} > ${shQuote(files.containerOut)} 2> ${shQuote(files.containerErr)}`,
-      `echo $? > ${shQuote(files.containerExit)}`,
-      "",
-    ].join("\n");
-    writeFileSync(files.sh, script, { encoding: "utf8" });
-    writeExecRecord(files.json, {
-      execution_id: executionId,
-      container,
-      container_id: this.inspectContainerIdSync(container) ?? undefined,
-      run_id: opts.runId ?? null,
-      argv_preview: [bin, ...args].slice(0, 12),
-      phase: "started",
-      started_at: new Date().toISOString(),
-    });
     runDirHost(opts);
-    const started = this.docker.run(["exec", "-d", "-w", runRootOf(opts), container, "sh", files.containerSh], {
-      timeoutMs: 15_000,
-    });
+    const files = opFiles(opts.workspaceHost, executionId, containerRootOf(opts));
+    const capSec = Math.ceil((timeoutMs ?? DEFAULT_KALI_LIMITS.maxBackgroundRuntimeMs) / 1000);
+    const containerId = this.inspectContainerIdSync(container);
+    this.prepareExecution(opts, container, containerId, bin, args, executionId, files, capSec, true);
+    let started: DockerExecResult;
+    try {
+      started = this.docker.run(["exec", "-d", "-w", runRootOf(opts), container, "sh", files.containerSh], {
+        timeoutMs: 15_000,
+      });
+    } catch (err) {
+      const outcome = this.cancelExecutionSync(opts, executionId);
+      if (outcome === "confirmed") {
+        throw new DomainError("kali_start", err instanceof Error ? err.message : String(err), "protocol_error");
+      }
+      // unknown or already_done: keep it in flight; recovery reads the end.
+      const inFlight = this.backgroundInFlight(opts, files, container, executionId, {
+        stdout: "",
+        stderr: err instanceof Error ? err.message : String(err),
+        code: 1,
+        timedOut: false,
+      });
+      this.last.set(opts.runId ?? opts.campaignId, inFlight);
+      return inFlight;
+    }
     if (started.code !== 0) {
-      throw new DomainError("kali_start", started.stderr || "background exec failed", "protocol_error");
+      const outcome = this.cancelExecutionSync(opts, executionId);
+      if (outcome === "confirmed") {
+        throw new DomainError("kali_start", started.stderr || "background exec failed", "protocol_error");
+      }
+      // unknown or already_done: keep it in flight; recovery reads the end.
+      const inFlight = this.backgroundInFlight(opts, files, container, executionId, started);
+      this.last.set(opts.runId ?? opts.campaignId, inFlight);
+      return inFlight;
     }
     const out = {
       stdout: JSON.stringify({ pending: true, execution_id: executionId, path: files.containerOut }),
@@ -1122,6 +1540,24 @@ export class KaliRuntime {
     };
     this.last.set(opts.runId ?? opts.campaignId, out);
     return out;
+  }
+
+  private backgroundInFlight(
+    _opts: KaliStartOpts,
+    files: OpFiles,
+    container: string,
+    executionId: string,
+    result: DockerExecResult,
+  ): DockerExecResult & { truncated: boolean; container: string; pending: true } {
+    return {
+      stdout: JSON.stringify({ pending: true, execution_id: executionId, path: files.containerOut, uncertain: true }),
+      stderr: result.stderr || "background exec failed; state unknown",
+      code: result.code,
+      timedOut: result.timedOut,
+      truncated: false,
+      container,
+      pending: true,
+    };
   }
 
   writeWorkspace(
@@ -1229,9 +1665,10 @@ export class KaliRuntime {
     return this.docker.run(["exec", name, "sh", "-c", script], { timeoutMs, maxBytes: 65_536 });
   }
 
-  query(campaignId: string): "unknown" | "completed" | "failed" {
-    const box = this.inspectCampaign(campaignId);
-    if (box === "missing" || box === "exited") return "failed";
+  /** Campaign-level legacy query without an execution handle: there is nothing
+   *  to prove a specific invocation's outcome, so it never infers failure from
+   *  the container state (C14). */
+  query(_campaignId: string): "unknown" | "completed" | "failed" {
     return "unknown";
   }
 
@@ -1408,20 +1845,33 @@ function runDirHost(opts: KaliStartOpts): string | null {
   return dir;
 }
 
-function opFiles(workspaceHost: string, executionId: string, containerRoot = "/workspace"): {
+export interface OpFiles {
   sh: string;
   out: string;
   err: string;
   exit: string;
+  /** Legacy combined record (old readers and host projections). */
   json: string;
   pid: string;
+  pgid: string;
+  /** C14 split records: host intent, in-container start, in-container end. */
+  intent: string;
+  start: string;
+  end: string;
+  cancel: string;
   containerSh: string;
   containerOut: string;
   containerErr: string;
   containerExit: string;
   containerJson: string;
   containerPid: string;
-} {
+  containerPgid: string;
+  containerIntent: string;
+  containerStart: string;
+  containerEnd: string;
+}
+
+function opFiles(workspaceHost: string, executionId: string, containerRoot = "/workspace"): OpFiles {
   const id = executionId.replace(/[^a-zA-Z0-9_.-]/g, "_");
   const dir = join(workspaceHost, ".rionext-ops");
   return {
@@ -1431,50 +1881,508 @@ function opFiles(workspaceHost: string, executionId: string, containerRoot = "/w
     exit: join(dir, `${id}.exit`),
     json: join(dir, `${id}.json`),
     pid: join(dir, `${id}.pid`),
+    pgid: join(dir, `${id}.pgid`),
+    intent: join(dir, `${id}.intent.json`),
+    start: join(dir, `${id}.start.json`),
+    end: join(dir, `${id}.end.json`),
+    cancel: join(dir, `${id}.cancel.json`),
     containerSh: `${containerRoot}/.rionext-ops/${id}.sh`,
     containerOut: `${containerRoot}/.rionext-ops/${id}.out`,
     containerErr: `${containerRoot}/.rionext-ops/${id}.err`,
     containerExit: `${containerRoot}/.rionext-ops/${id}.exit`,
     containerJson: `${containerRoot}/.rionext-ops/${id}.json`,
     containerPid: `${containerRoot}/.rionext-ops/${id}.pid`,
+    containerPgid: `${containerRoot}/.rionext-ops/${id}.pgid`,
+    containerIntent: `${containerRoot}/.rionext-ops/${id}.intent.json`,
+    containerStart: `${containerRoot}/.rionext-ops/${id}.start.json`,
+    containerEnd: `${containerRoot}/.rionext-ops/${id}.end.json`,
   };
 }
 
+function containerOf(opts: KaliStartOpts): string {
+  // Shared contest containers are named explicitly; never derive a per-campaign
+  // name for them (the old adapter inspected the wrong container).
+  return opts.shared?.name ?? containerName(opts.campaignId);
+}
+
+export const EXEC_RECORD_FORMAT_VERSION = 2;
+
 /**
- * The persistent per-execution record (H04 §6.5): what was launched, where,
- * for which run, and how it ended. Written atomically (tmp + rename) so a
- * query never reads a half-written record.
+ * The persistent per-execution identity (C14). `intent` is host-written before
+ * launch; `started` and `ended` are written inside the container. A record
+ * without format_version >= 2 and a container_id is legacy evidence only.
  */
 export interface ExecRecord {
+  format_version?: number;
   execution_id: string;
   container: string;
   /** Docker container ID when known: a reused NAME never matches (E16/P1-05). */
   container_id?: string;
+  campaign_id?: string;
   run_id: string | null;
+  controller_generation?: number | null;
+  fence?: number | null;
   argv_preview: string[];
-  phase: "started" | "ended";
+  phase: "intent" | "started" | "ended" | "cancelled";
+  source?: "host" | "container";
   started_at: string;
   ended_at?: string;
   code?: number;
+  /** 128+n when the wrapper observed a signal exit. */
+  signal?: number | null;
   timed_out?: boolean;
+  pid?: number;
+  pgid?: number;
+  /** The wrapper watchdog: in-container `timeout` plus a KILL-after grace. */
+  watchdog?: { timeout_sec: number; kill_after_sec: number };
   cancel_requested?: boolean;
   cancel_confirmed?: boolean;
+  cancel_updated_at?: string;
 }
 
+function recordNonce(): string {
+  return `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** tmp + unique nonce + rename: readers never observe a half-written record. */
 export function writeExecRecord(path: string, record: ExecRecord): void {
   mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.tmp-${process.pid}`;
-  writeFileSync(tmp, JSON.stringify(record), "utf8");
-  // rename over the target is atomic on POSIX and on Windows (Node maps to
-  // MoveFileEx with REPLACE_EXISTING).
-  renameSync(tmp, path);
+  const tmp = `${path}.tmp-${recordNonce()}`;
+  try {
+    writeFileSync(tmp, JSON.stringify(record), "utf8");
+    // rename over the target is atomic on POSIX and on Windows (Node maps to
+    // MoveFileEx with REPLACE_EXISTING).
+    renameSync(tmp, path);
+  } finally {
+    rmSyncSilent(tmp);
+  }
 }
 
 export function readExecRecord(path: string): ExecRecord | null {
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8")) as ExecRecord;
-    return parsed && typeof parsed.execution_id === "string" ? parsed : null;
+    if (!parsed || typeof parsed.execution_id !== "string") return null;
+    if (parsed.format_version != null && (typeof parsed.format_version !== "number" || parsed.format_version < 1)) return null;
+    if (parsed.phase != null && !["intent", "started", "ended", "cancelled"].includes(parsed.phase)) return null;
+    return parsed;
   } catch {
     return null;
   }
+}
+
+interface ExecutionBundle {
+  intent: ExecRecord | null;
+  start: ExecRecord | null;
+  end: ExecRecord | null;
+  legacy: ExecRecord | null;
+  cancel: ExecRecord | null;
+  exitRaw: number | null;
+}
+
+function readExecutionBundle(files: OpFiles, executionId: string, _container: string): ExecutionBundle {
+  const pick = (path: string): ExecRecord | null => {
+    const rec = readExecRecord(path);
+    return rec && rec.execution_id === executionId ? rec : null;
+  };
+  return {
+    intent: pick(files.intent),
+    start: pick(files.start),
+    end: pick(files.end),
+    legacy: pick(files.json),
+    cancel: pick(files.cancel),
+    exitRaw: readNumberFile(files.exit, true),
+  };
+}
+
+function isStrongRecord(rec: ExecRecord | null, executionId: string, container: string): rec is ExecRecord {
+  return Boolean(
+    rec &&
+      rec.execution_id === executionId &&
+      rec.container === container &&
+      typeof rec.format_version === "number" &&
+      rec.format_version >= EXEC_RECORD_FORMAT_VERSION &&
+      typeof rec.container_id === "string" &&
+      rec.container_id.length > 0,
+  );
+}
+
+function trustedEndRecord(bundle: ExecutionBundle, executionId: string, container: string): ExecRecord | null {
+  const rec = bundle.end;
+  if (!isStrongRecord(rec, executionId, container)) return null;
+  if (rec.phase !== "ended" || rec.source !== "container") return null;
+  if (typeof rec.code !== "number" || !Number.isFinite(rec.code)) return null;
+  // Only an in-container end fact with the real process identity is terminal.
+  if (!rec.pid || !rec.pgid) return null;
+  return rec;
+}
+
+function exitStatus(bundle: ExecutionBundle, executionId: string, container: string): "unknown" | "completed" | "failed" {
+  const end = trustedEndRecord(bundle, executionId, container);
+  if (end) return end.code === 0 ? "completed" : "failed";
+  // A bare legacy .exit, a host-side projection, a missing container, or an
+  // absent record is never terminal evidence.
+  return "unknown";
+}
+
+function identityContainerId(
+  bundle: ExecutionBundle,
+  executionId: string,
+  container: string,
+): { id: string | null; conflict: boolean } {
+  const ids = new Set<string>();
+  // The host intent carries the container id before launch; start/legacy may
+  // also be present. Conflicting ids are an identity conflict, not a reason to
+  // probe or signal.
+  for (const rec of [bundle.start, bundle.intent, bundle.legacy]) {
+    if (isStrongRecord(rec, executionId, container) && rec.container_id) ids.add(rec.container_id);
+  }
+  return { id: ids.size === 1 ? [...ids][0]! : null, conflict: ids.size > 1 };
+}
+
+export type KaliExecutionStatus = "running" | "completed" | "failed" | "unknown";
+
+export interface KaliExecutionEvidence {
+  status: KaliExecutionStatus;
+  evidenceRef?: string;
+  reason?: string;
+  effect?: "possible";
+  code?: number;
+  signal?: number | null;
+  container?: string;
+  container_id?: string;
+  pid?: number;
+  pgid?: number;
+}
+
+function terminalEvidence(
+  code: number,
+  evidenceRef: string,
+  record: ExecRecord,
+  container: string,
+): KaliExecutionEvidence {
+  const common = {
+    evidenceRef,
+    code,
+    container,
+    ...(record.container_id ? { container_id: record.container_id } : {}),
+    ...(record.pid ? { pid: record.pid } : {}),
+    ...(record.pgid ? { pgid: record.pgid } : {}),
+    ...(record.signal != null ? { signal: record.signal } : {}),
+  };
+  if (code === 0) return { status: "completed", ...common };
+  return { status: "failed", ...common, effect: "possible" };
+}
+
+type ProbeResult =
+  | { kind: "alive" | "descendant"; pid?: number; pgid?: number }
+  | { kind: "dead" }
+  | { kind: "no_marker" }
+  | { kind: "unknown"; reason: string };
+
+function parseProbeResult(r: DockerExecResult): ProbeResult {
+  if (r.code !== 0) return { kind: "unknown", reason: `probe_exit_${r.code}` };
+  const line = r.stdout.trim().split(/\r?\n/)[0] ?? "";
+  if (!line) return { kind: "unknown", reason: "probe_empty" };
+  const [word, pRaw, gRaw] = line.split(/\s+/);
+  const p = Number(pRaw);
+  const g = Number(gRaw);
+  switch (word) {
+    case "alive":
+      return { kind: "alive", ...(Number.isInteger(p) && p > 0 ? { pid: p } : {}), ...(Number.isInteger(g) && g > 0 ? { pgid: g } : {}) };
+    case "descendant":
+      return { kind: "descendant", ...(Number.isInteger(p) && p > 0 ? { pid: p } : {}), ...(Number.isInteger(g) && g > 0 ? { pgid: g } : {}) };
+    case "dead":
+      return { kind: "dead" };
+    case "no_marker":
+      return { kind: "no_marker" };
+    case "pid_mismatch":
+      return { kind: "unknown", reason: "pid_reused" };
+    case "group_unknown":
+      return { kind: "unknown", reason: "group_unconfirmed" };
+    default:
+      return { kind: "unknown", reason: `probe_unexpected:${line}` };
+  }
+}
+
+function sleepSync(ms: number): void {
+  if (ms <= 0) return;
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function readNumberFile(path: string, allowZero = false): number | null {
+  try {
+    const raw = readFileSync(path, "utf8").trim();
+    if (!/^\d+$/.test(raw)) return null;
+    const n = Number(raw);
+    if (!Number.isSafeInteger(n)) return null;
+    return n > 0 || (allowZero && n === 0) ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+function cancelGraceMs(opts: KaliStartOpts): number {
+  const raw = opts.cancelGraceMs ?? 1_000;
+  if (!Number.isFinite(raw)) return 1_000;
+  return Math.max(0, Math.min(10_000, Math.floor(raw)));
+}
+
+/** Bounded KILL grace for the in-container timeout watchdog. */
+function watchdogKillAfterSec(capSec: number): number {
+  return Math.max(1, Math.min(30, Math.ceil(capSec / 10)));
+}
+
+function delay(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isMissingDockerObject(stderr: string): boolean {
+  return /no such (object|container)|not found|does not exist|no such id/i.test(stderr);
+}
+
+function jsonPrefix(value: Record<string, unknown>): string {
+  const text = JSON.stringify(value);
+  return text.endsWith("}") ? text.slice(0, -1) : text;
+}
+
+interface WrapperPlan {
+  executionId: string;
+  container: string;
+  containerId: string | null;
+  campaignId: string;
+  runId: string | null;
+  controllerGeneration: number | null;
+  fence: number | null;
+  background: boolean;
+  capSec: number;
+  killAfterSec: number;
+  argvPreview: string[];
+  command: string;
+  files: OpFiles;
+}
+
+/**
+ * One generated wrapper for foreground and background runs. It re-execs under
+ * setsid when available so the recorded PGID is a dedicated process group; it
+ * writes the start record before spawning and the end record after waiting.
+ * Both records are tmp+nonce+rename, and only this in-container wrapper ever
+ * writes them.
+ */
+function buildExecWrapper(plan: WrapperPlan): string {
+  const startPrefix = jsonPrefix({
+    format_version: EXEC_RECORD_FORMAT_VERSION,
+    execution_id: plan.executionId,
+    source: "container",
+    phase: "started",
+    container: plan.container,
+    ...(plan.containerId ? { container_id: plan.containerId } : {}),
+    campaign_id: plan.campaignId,
+    run_id: plan.runId,
+    controller_generation: plan.controllerGeneration,
+    fence: plan.fence,
+    argv_preview: plan.argvPreview,
+    watchdog: { timeout_sec: plan.capSec, kill_after_sec: plan.killAfterSec },
+  });
+  const endPrefix = jsonPrefix({
+    format_version: EXEC_RECORD_FORMAT_VERSION,
+    execution_id: plan.executionId,
+    source: "container",
+    phase: "ended",
+    container: plan.container,
+    ...(plan.containerId ? { container_id: plan.containerId } : {}),
+    campaign_id: plan.campaignId,
+    run_id: plan.runId,
+    controller_generation: plan.controllerGeneration,
+    fence: plan.fence,
+    argv_preview: plan.argvPreview,
+    watchdog: { timeout_sec: plan.capSec, kill_after_sec: plan.killAfterSec },
+  });
+  return [
+    "#!/bin/sh",
+    "# rionext unified exec wrapper v2 (foreground/background)",
+    "set +e",
+    `EXEC_ID=${shQuote(plan.executionId)}`,
+    `OPS=${shQuote(dirname(plan.files.containerStart))}`,
+    `START=${shQuote(plan.files.containerStart)}`,
+    `END=${shQuote(plan.files.containerEnd)}`,
+    `PIDFILE=${shQuote(plan.files.containerPid)}`,
+    `PGIDFILE=${shQuote(plan.files.containerPgid)}`,
+    `OUT=${shQuote(plan.files.containerOut)}`,
+    `ERR=${shQuote(plan.files.containerErr)}`,
+    `EXITFILE=${shQuote(plan.files.containerExit)}`,
+    `CONTAINER=${shQuote(plan.container)}`,
+    `CONTAINER_ID=${shQuote(plan.containerId ?? "")}`,
+    `CAP=${shQuote(String(plan.capSec))}`,
+    `KILL_AFTER=${shQuote(String(plan.killAfterSec))}`,
+    `BACKGROUND=${plan.background ? "1" : "0"}`,
+    `START_PREFIX=${shQuote(startPrefix)}`,
+    `END_PREFIX=${shQuote(endPrefix)}`,
+    'NONCE="$$-$(date +%s%N 2>/dev/null || date +%s)-${RANDOM:-0}"',
+    "N=0",
+    "write_atomic() {",
+    "  target=$1",
+    "  content=$2",
+    "  N=$((N + 1))",
+    '  tmp="${target}.tmp.$$.${NONCE}.${N}"',
+    '  printf \'%s\\n\' "$content" > "$tmp" 2>/dev/null && mv -f "$tmp" "$target" 2>/dev/null',
+    '  rm -f "$tmp" 2>/dev/null',
+    "}",
+    'mkdir -p "$OPS" 2>/dev/null || true',
+    'export RIONEXT_EXEC="$EXEC_ID"',
+    'if [ -z "${RIONEXT_EXEC_SETSID:-}" ] && command -v setsid >/dev/null 2>&1; then',
+    "  # Only use setsid when -w propagates the child status (util-linux does;",
+    "  # some BusyBox builds return 0 immediately).",
+    "  setsid -w sh -c 'exit 7' >/dev/null 2>&1",
+    "  SETSID_RC=$?",
+    '  if [ "$SETSID_RC" -eq 7 ]; then',
+    "    export RIONEXT_EXEC_SETSID=1",
+    '    exec setsid -w sh "$0" "$@"',
+    "  fi",
+    "fi",
+    "unset RIONEXT_EXEC_SETSID",
+    "PID=$$",
+    'STAT=$(cat "/proc/$$/stat" 2>/dev/null)',
+    'REST=${STAT##*) }',
+    "PGID=$(printf '%s\\n' \"$REST\" | awk '{print $3}' 2>/dev/null)",
+    'case "$PGID" in \'\'|*[!0-9]*) PGID="" ;; esac',
+    'if [ -z "$PGID" ]; then PGID=$(ps -o pgid= -p $$ 2>/dev/null | tr -d \' \'); fi',
+    'case "$PGID" in \'\'|*[!0-9]*) PGID=$PID ;; esac',
+    'if [ -z "$CONTAINER_ID" ]; then',
+    "  CONTAINER_ID=$(sed -n 's/.*docker-\\([0-9a-f]\\{12,\\}\\).*/\\1/p' /proc/self/cgroup 2>/dev/null | head -n1)",
+    "fi",
+    'write_atomic "$PIDFILE" "$PID"',
+    'write_atomic "$PGIDFILE" "$PGID"',
+    'NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)',
+    'write_atomic "$START" "$(printf \'%s,"pid":%s,"pgid":%s,"started_at":"%s"}\' "$START_PREFIX" "$PID" "$PGID" "$NOW")"',
+    'CHILD=""',
+    "write_end() {",
+    "  code=$1",
+    '  now=$(date -u +%Y-%m-%dT%H:%M:%SZ)',
+    "  sig=null",
+    '  if [ "$code" -gt 128 ] 2>/dev/null && [ "$code" -lt 160 ] 2>/dev/null; then',
+    "    sig=$((code - 128))",
+    "  fi",
+    "  tflag=false",
+    '  { [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; } 2>/dev/null && tflag=true',
+    '  write_atomic "$END" "$(printf \'%s,"pid":%s,"pgid":%s,"code":%s,"signal":%s,"timed_out":%s,"ended_at":"%s"}\' "$END_PREFIX" "$PID" "$PGID" "$code" "$sig" "$tflag" "$now")"',
+    "}",
+    "on_signal() {",
+    "  trap '' TERM INT HUP",
+    '  if [ -n "$CHILD" ]; then kill -TERM "$CHILD" 2>/dev/null || true; fi',
+    "  # A cancelled wrapper cannot prove its descendants are gone: no end fact.",
+    "  exit 143",
+    "}",
+    "trap 'on_signal' TERM INT HUP",
+    'if [ "$BACKGROUND" = "1" ]; then',
+    `  timeout -k "$KILL_AFTER" "$CAP" ${plan.command} > "$OUT" 2> "$ERR" &`,
+    "else",
+    `  timeout -k "$KILL_AFTER" "$CAP" ${plan.command} &`,
+    "fi",
+    "CHILD=$!",
+    'wait "$CHILD"',
+    "CODE=$?",
+    "trap - TERM INT HUP",
+    'write_end "$CODE"',
+    'if [ "$BACKGROUND" = "1" ]; then',
+    '  write_atomic "$EXITFILE" "$CODE"',
+    "fi",
+    'exit "$CODE"',
+    "",
+  ].join("\n");
+}
+
+export function probeCommand(
+  executionId: string,
+  pid: number | null,
+  pgid: number | null,
+  pidPath: string,
+  pgidPath: string,
+): string {
+  return [
+    "# rionext-probe-v2",
+    `ID=${shQuote(executionId)}`,
+    `P=${shQuote(pid == null ? "" : String(pid))}`,
+    `G=${shQuote(pgid == null ? "" : String(pgid))}`,
+    `PIDFILE=${shQuote(pidPath)}`,
+    `PGIDFILE=${shQuote(pgidPath)}`,
+    'if [ -z "$P" ] && [ -f "$PIDFILE" ]; then P=$(cat "$PIDFILE" 2>/dev/null); fi',
+    'if [ -z "$G" ] && [ -f "$PGIDFILE" ]; then G=$(cat "$PGIDFILE" 2>/dev/null); fi',
+    'case "$P" in \'\'|*[!0-9]*) P="" ;; esac',
+    'case "$G" in \'\'|*[!0-9]*) G="" ;; esac',
+    "# comm may contain spaces and ')'; parse pgrp after the last ') '.",
+    "pgid_of() {",
+    '  st=$(cat "/proc/$1/stat" 2>/dev/null)',
+    '  r=${st##*) }',
+    '  printf \'%s\\n\' "$r" | awk \'{print $3}\' 2>/dev/null',
+    "}",
+    'if [ -n "$P" ] && [ -d "/proc/$P" ]; then',
+    '  if tr "\\000" "\\n" < "/proc/$P/environ" 2>/dev/null | grep -Fqx "RIONEXT_EXEC=$ID"; then',
+    '    ag=$(pgid_of "$P")',
+    '    [ -n "$ag" ] && G=$ag',
+    '    echo "alive $P $G"',
+    "  else",
+    '    echo "pid_mismatch $P"',
+    "  fi",
+    "  exit 0",
+    "fi",
+    'for f in /proc/[0-9]*/environ; do',
+    '  [ -r "$f" ] || continue',
+    '  if tr "\\000" "\\n" < "$f" 2>/dev/null | grep -Fqx "RIONEXT_EXEC=$ID"; then',
+    '    mp=${f#/proc/}; mp=${mp%/environ}',
+    '    mg=$(pgid_of "$mp")',
+    '    if [ -z "$P" ]; then',
+    '      echo "alive $mp $mg"',
+    "    else",
+    '      echo "descendant $mp $mg"',
+    "    fi",
+    "    exit 0",
+    "  fi",
+    "done",
+    'if [ -z "$P" ]; then echo "no_marker"; exit 0; fi',
+    "# No marker process remains. The recorded group being empty proves no",
+    "# attributable process is left; a group that still has members is unknown",
+    "# because it may be shared with unrelated processes.",
+    'if [ -n "$G" ] && [ "$G" -gt 1 ] 2>/dev/null; then',
+    '  if kill -0 "-$G" 2>/dev/null; then',
+    '    echo "group_unknown $G"',
+    "  else",
+    '    echo "dead"',
+    "  fi",
+    "else",
+    '  echo "group_unknown"',
+    "fi",
+    "exit 0",
+  ].join("\n");
+}
+
+export function signalCommand(executionId: string, pid: number | null, pgid: number | null, signal: "TERM" | "KILL"): string {
+  return [
+    "# rionext-signal-v2",
+    `ID=${shQuote(executionId)}`,
+    `P=${shQuote(pid == null ? "" : String(pid))}`,
+    `G=${shQuote(pgid == null ? "" : String(pgid))}`,
+    `SIG=${shQuote(signal)}`,
+    'case "$P" in \'\'|*[!0-9]*) P="" ;; esac',
+    'case "$G" in \'\'|*[!0-9]*) G="" ;; esac',
+    'if [ -n "$G" ] && [ "$G" -gt 1 ] 2>/dev/null && [ "$G" = "$P" ]; then',
+    `  if kill -${signal} "-$G" 2>/dev/null; then echo group_sent; exit 0; fi`,
+    "fi",
+    'if [ -n "$P" ] && [ "$P" -gt 1 ] 2>/dev/null; then',
+    '  if [ -r "/proc/$P/environ" ] && tr "\\000" "\\n" < "/proc/$P/environ" 2>/dev/null | grep -Fqx "RIONEXT_EXEC=$ID"; then',
+    `    if kill -${signal} "$P" 2>/dev/null; then echo pid_sent; exit 0; fi`,
+    "  fi",
+    "fi",
+    "sent=0",
+    'for f in /proc/[0-9]*/environ; do',
+    '  [ -r "$f" ] || continue',
+    '  if tr "\\000" "\\n" < "$f" 2>/dev/null | grep -Fqx "RIONEXT_EXEC=$ID"; then',
+    '    mp=${f#/proc/}; mp=${mp%/environ}',
+    `    if [ "$mp" -gt 1 ] 2>/dev/null; then kill -${signal} "$mp" 2>/dev/null && sent=1; fi`,
+    "  fi",
+    "done",
+    '[ "$sent" = 1 ] && { echo marker_sent; exit 0; }',
+    'echo "signal_failed"',
+    "exit 0",
+  ].join("\n");
 }

@@ -28,24 +28,46 @@ function optsFor(dir: string, campaignId: string): KaliStartOpts {
     allowAssets: [],
     network: "none",
     capabilities: ["ctf"],
+    cancelGraceMs: 5,
   };
 }
 
-test("E15: a foreground exec writes a persistent record; a restarted runtime reads it", async () => {
+test("E15: a foreground exec writes an intent; only the container end record is terminal", async () => {
   const dir = tmp();
   const docker = new FakeDockerCli();
   const rt = new KaliRuntime(docker);
   const opts = optsFor(dir, "e15");
   const r = await rt.execAsync(opts, "cat", ["readme"], { executionId: "kali_inv_e15" });
   assert.equal(r.code, 0);
-  const recordPath = join(dir, "workspace", "e15", ".rionext-ops", "kali_inv_e15.json");
-  const record = readExecRecord(recordPath);
-  assert.ok(record, "record persisted");
-  assert.equal(record!.phase, "ended");
-  assert.equal(record!.code, 0);
-  assert.equal(record!.container, "rionext-kali-e15");
-  assert.deepEqual(record!.argv_preview, ["cat", "readme"]);
-  assert.ok(record!.ended_at);
+  const ops = join(dir, "workspace", "e15", ".rionext-ops");
+  const intent = readExecRecord(join(ops, "kali_inv_e15.intent.json"));
+  assert.ok(intent, "launch intent persisted");
+  assert.equal(intent!.phase, "intent");
+  assert.equal(intent!.container, "rionext-kali-e15");
+  assert.equal(intent!.container_id, "cid-rionext-kali-e15");
+  assert.deepEqual(intent!.argv_preview, ["cat", "readme"]);
+  // The host result alone is not terminal.
+  assert.equal(readExecRecord(join(ops, "kali_inv_e15.json"))?.phase, "started");
+  assert.equal(await rt.backgroundStatusAsync(opts, "kali_inv_e15"), "unknown");
+
+  // The wrapper writes the only terminal fact inside the container.
+  writeExecRecord(join(ops, "kali_inv_e15.end.json"), {
+    format_version: 2,
+    execution_id: "kali_inv_e15",
+    container: "rionext-kali-e15",
+    container_id: "cid-rionext-kali-e15",
+    run_id: null,
+    argv_preview: ["cat", "readme"],
+    phase: "ended",
+    source: "container",
+    pid: 321,
+    pgid: 321,
+    code: 0,
+    signal: null,
+    timed_out: false,
+    started_at: new Date().toISOString(),
+    ended_at: new Date().toISOString(),
+  });
   // a fresh runtime (process restart, empty memory) answers from the record
   const rt2 = new KaliRuntime(docker);
   assert.equal(await rt2.backgroundStatusAsync(opts, "kali_inv_e15"), "completed");
@@ -62,9 +84,10 @@ test("E15: a background exec keeps its exit file and its record agrees", async (
   const record = readExecRecord(recordPath);
   assert.ok(record);
   assert.equal(record!.phase, "started");
-  // the background script writes its own pid marker first
+  // the unified wrapper writes its own pid marker first
   const script = readFileSync(join(dir, "workspace", "e15b", ".rionext-ops", "kali_inv_e15b.sh"), "utf8");
-  assert.match(script, /echo \$\$ > /);
+  assert.match(script, /write_atomic "\$PIDFILE" "\$PID"/);
+  assert.match(script, /rionext unified exec wrapper v2/);
 });
 
 /** Probe-driven fake: the container reports the process alive once, then dead. */
@@ -80,6 +103,7 @@ class CancelFake implements DockerCli {
     this.calls.push(argv);
     if (argv[0] === "image") return { ...OK, stdout: "sha256:f\n" };
     if (argv[0] === "inspect" && argv.some((a) => a.includes("Config.Labels"))) return { ...OK, stdout: '{"rionext.from":"master"}' };
+    if (argv[0] === "inspect" && argv.some((a) => a.includes("{{.Id}}"))) return { ...OK, stdout: `cid-${argv[argv.length - 1]}\n` };
     if (argv[0] === "inspect") return { ...OK, stdout: "true\n" };
     return OK;
   }
@@ -87,6 +111,7 @@ class CancelFake implements DockerCli {
     this.calls.push(argv);
     if (argv[0] === "image") return { ...OK, stdout: "sha256:f\n" };
     if (argv[0] === "inspect" && argv.some((a) => a.includes("Config.Labels"))) return { ...OK, stdout: '{"rionext.from":"master"}' };
+    if (argv[0] === "inspect" && argv.some((a) => a.includes("{{.Id}}"))) return { ...OK, stdout: `cid-${argv[argv.length - 1]}\n` };
     if (argv[0] === "inspect") return { ...OK, stdout: "true\n" };
     if (argv[0] === "exec") {
       const script = String(argv[argv.length - 1] ?? "");
@@ -110,11 +135,16 @@ test("E17: cancel probes the persisted pid marker, kills the process group, and 
   const opts = optsFor(dir, "e17");
   const recordPath = join(dir, "workspace", "e17", ".rionext-ops", "kali_inv_e17.json");
   writeExecRecord(recordPath, {
+    format_version: 2,
     execution_id: "kali_inv_e17",
     container: "rionext-kali-e17",
+    container_id: "cid-rionext-kali-e17",
     run_id: null,
     argv_preview: ["nmap"],
     phase: "started",
+    source: "container",
+    pid: 100,
+    pgid: 100,
     started_at: new Date().toISOString(),
   });
   const result = await rt.cancelExecution(opts, "kali_inv_e17");
@@ -150,11 +180,16 @@ test("E17: a dead pid marker confirms without signaling (pid reuse is safe)", as
   const rt = new KaliRuntime(docker);
   const opts = optsFor(dir, "e17b");
   writeExecRecord(join(dir, "workspace", "e17b", ".rionext-ops", "kali_inv_e17b.json"), {
+    format_version: 2,
     execution_id: "kali_inv_e17b",
     container: "rionext-kali-e17b",
+    container_id: "cid-rionext-kali-e17b",
     run_id: null,
     argv_preview: ["sleep"],
     phase: "started",
+    source: "container",
+    pid: 100,
+    pgid: 100,
     started_at: new Date().toISOString(),
   });
   const result = await rt.cancelExecution(opts, "kali_inv_e17b");
@@ -190,11 +225,16 @@ test("P1-05: a failed docker probe is unknown, never a confirmation", async () =
   const opts = optsFor(dir, "p15a");
   const recordPath = join(dir, "workspace", "p15a", ".rionext-ops", "kali_inv_p15a.json");
   writeExecRecord(recordPath, {
+    format_version: 2,
     execution_id: "kali_inv_p15a",
     container: "rionext-kali-p15a",
+    container_id: "cid-rionext-kali-p15a",
     run_id: null,
     argv_preview: ["sleep"],
     phase: "started",
+    source: "container",
+    pid: 100,
+    pgid: 100,
     started_at: new Date().toISOString(),
   });
   const result = await rt.cancelExecution(opts, "kali_inv_p15a");
@@ -222,12 +262,16 @@ test("P1-05: a reused container name with a different container id refuses to si
   const opts = optsFor(dir, "p15c");
   const recordPath = join(dir, "workspace", "p15c", ".rionext-ops", "kali_inv_p15c.json");
   writeExecRecord(recordPath, {
+    format_version: 2,
+    source: "container",
     execution_id: "kali_inv_p15c",
     container: "rionext-kali-p15c",
     container_id: "cid-the-original",
     run_id: null,
     argv_preview: ["sleep"],
     phase: "started",
+    pid: 100,
+    pgid: 100,
     started_at: new Date().toISOString(),
   });
   // the fake answers {{.Id}} with a DIFFERENT id: the name was reused

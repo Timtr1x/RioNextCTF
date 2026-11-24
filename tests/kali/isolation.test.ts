@@ -10,7 +10,7 @@ import { loadKaliSpec } from "../../src/eval/helpers.ts";
 import { FakeDockerCli, ProcessDockerCli } from "../../src/tools/docker-cli.ts";
 import { checkEgress, checkRedirect, isLoopbackHost, parseAllowList, parseDestination } from "../../src/tools/egress.ts";
 import { assertKaliArgv, KALI_KEEPER_NAME, shouldBackgroundKali, workspaceRelPath } from "../../src/tools/kali-profile.ts";
-import { buildContainerSpec, kaliEntrypointHost, KaliRuntime, containerName, parseGetentHosts, systemLookup4 } from "../../src/tools/kali-runtime.ts";
+import { buildContainerSpec, kaliEntrypointHost, KaliRuntime, containerName, parseGetentHosts, systemLookup4, writeExecRecord } from "../../src/tools/kali-runtime.ts";
 import type { RunLease } from "../../src/domain/types.ts";
 
 function tmp(): string {
@@ -268,10 +268,27 @@ test("recover with a persisted handle reconciles by evidence without resending",
   e.budget.reserve("t-rec2", inv.id, 1, 0, 0);
   e.invocations.mark(inv.id, "dispatching");
   assert.equal(e.storage.acquireResourceLock("t-rec2", "workspace:t-rec2", inv.id, false), true);
-  // The command actually finished: its exit record exists in the workspace.
+  // The command actually finished: the in-container wrapper's end record is
+  // the only terminal evidence (C14). A bare legacy .exit is not enough.
   const opsDir = join(dir, "workspace", "t-rec2", ".rionext-ops");
   mkdirSync(opsDir, { recursive: true });
-  writeFileSync(join(opsDir, `${handle}.exit`), "0");
+  writeExecRecord(join(opsDir, `${handle}.end.json`), {
+    format_version: 2,
+    execution_id: handle,
+    container: containerName("t-rec2"),
+    container_id: `cid-${containerName("t-rec2")}`,
+    run_id: lease.run_id,
+    argv_preview: ["nmap"],
+    phase: "ended",
+    source: "container",
+    pid: 321,
+    pgid: 321,
+    code: 0,
+    signal: null,
+    timed_out: false,
+    started_at: new Date().toISOString(),
+    ended_at: new Date().toISOString(),
+  });
   const rec = await e.dispatchGate.recover("t-rec2");
   assert.equal(rec.reconciled, 1);
   assert.equal(String(e.invocations.get(inv.id).state), "reconciled");
@@ -728,7 +745,10 @@ test("bash and curl stay synchronous even when timeout_ms exceeds 60s", () => {
   );
   const exec = docker.calls.find((c) => c[0] === "exec");
   assert.ok(exec);
-  assert.ok(exec.some((a) => a.includes("timeout 180")), "the cap survives inside the exec script");
+  const scriptPath = exec[exec.length - 1]!;
+  const wrapper = readFileSync(join(dir, "ws", ".rionext-ops", scriptPath.split("/").pop()!), "utf8");
+  assert.match(wrapper, /CAP='180'/, "the cap survives inside the unified wrapper");
+  assert.match(wrapper, /timeout -k "\$KILL_AFTER" "\$CAP" 'bash'/);
 });
 
 test("nmap is detached so dispatch does not wait, then poll ingests when exit file appears", async () => {
@@ -751,6 +771,8 @@ test("nmap is detached so dispatch does not wait, then poll ingests when exit fi
   assert.equal(e.storage.getOperation(sent.execution_id!)?.state, "running");
   assert.ok(docker.calls.some((c) => c[0] === "exec" && c.includes("-d")));
   assert.ok(e.storage.listResourceLocks("t-bg").length >= 1);
+  // The background wrapper confirms the process is alive in the container.
+  docker.next = { stdout: "alive 100 100\n", stderr: "", code: 0, timedOut: false };
   const rec = await e.reconcile("t-bg");
   assert.equal(rec.still_running, 1);
   const opDir = join(dir, "workspace", "t-bg", ".rionext-ops");
@@ -758,7 +780,23 @@ test("nmap is detached so dispatch does not wait, then poll ingests when exit fi
   mkdirSync(opDir, { recursive: true });
   writeFileSync(join(opDir, `${id}.out`), "Nmap done: 1 IP up");
   writeFileSync(join(opDir, `${id}.err`), "");
-  writeFileSync(join(opDir, `${id}.exit`), "0\n");
+  writeExecRecord(join(opDir, `${id}.end.json`), {
+    format_version: 2,
+    execution_id: id,
+    container: containerName("t-bg"),
+    container_id: `cid-${containerName("t-bg")}`,
+    run_id: lease.run_id,
+    argv_preview: ["nmap"],
+    phase: "ended",
+    source: "container",
+    pid: 100,
+    pgid: 100,
+    code: 0,
+    signal: null,
+    timed_out: false,
+    started_at: new Date().toISOString(),
+    ended_at: new Date().toISOString(),
+  });
   const done = await e.reconcile("t-bg");
   assert.equal(done.still_running, 0);
   assert.ok(done.reconciled >= 1);
@@ -768,3 +806,33 @@ test("nmap is detached so dispatch does not wait, then poll ingests when exit fi
   e.close();
 });
 
+
+test("C14: a generic docker CLI error stays in flight instead of being settled completed", async () => {
+  const dir = tmp();
+  const docker = new FakeDockerCli();
+  const e = kaliEngine(dir, docker);
+  e.createCampaign(loadKaliSpec("t-c14err"));
+  const lease = kaliLease(e, "t-c14err");
+  docker.next = {
+    stdout: "",
+    stderr: "Cannot connect to the Docker daemon at unix:///var/run/docker.sock",
+    code: 1,
+    timedOut: false,
+  };
+  const sent = e.dispatchGate.dispatch({
+    lease,
+    purpose: "kali_run",
+    payload: { kind: "kali", bin: "bash", args: ["-c", "true"] },
+    effect: "unknown",
+    envTool: true,
+  });
+  assert.equal(sent.status, "sent");
+  assert.equal(sent.pending, true, "nonzero docker CLI exit without an end record is in flight");
+  assert.equal(e.storage.getOperation(sent.execution_id!)?.state, "running");
+  assert.notEqual(String(e.invocations.get(sent.invocation_id!).state), "completed");
+
+  const rec = await e.reconcile("t-c14err");
+  assert.ok(rec.marked_uncertain >= 1, "recovery cannot resolve a failed probe");
+  assert.equal(String(e.invocations.get(sent.invocation_id!).state), "uncertain");
+  e.close();
+});
