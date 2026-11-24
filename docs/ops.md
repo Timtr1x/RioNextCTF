@@ -104,7 +104,7 @@ OpenCode Go（`opencode.ai`）请求会自动带 `x-opencode-session`（战役�
 
 - **同一战役勿双 start。** ui 进程内在跑的战役，CLI 再 `start` 会被锁拒（`controller_lock_held`，报错里带 owner）；反过来也一样。ui 自己重复 start 返回 409 `already_running`。
 - **ui 进程重启 = 控制器崩溃恢复。** 重启后首个 `start`/`resume` 走 `recoverStaleRuns`：过期租约被接管，跑到一半的 Execute 片段标 `uncertain`，先 `reconcile` 再续跑。UI 详情页时间线上 uncertain 的 bar 点了就能 reconcile。
-- **关 ui 不会清战场。** 进程退出不 cancel 战役；战役容器还在，锁租约（60 分钟）到期前别的进程接不走，要么回 ui 里 pause/cancel，要么等租约过期。
+- **关 ui 不会清战场。** 进程退出不 cancel 战役；战役容器还在，控制面锁（默认 `run_lease_ms` = 2 分钟，心跳 20 秒续租）到期前别的进程接不走，要么回 ui 里 pause/cancel，要么等租约过期。
 - **上传暂存在数据目录。** 向导传的附件放 `.rionext/uploads/<id>/`，triage 只做确定性判定（magic bytes / ELF / ZIP 清单），不执行样本。删除战役不会清 uploads，自己删目录即可。
 - **Kali 长操作是子进程任务。** 基础设施页的 pull/build/protect/smoke 在 ui 里 spawn 子 CLI 跑（不阻塞事件循环），日志在任务卡片里轮询；同一时刻同类操作防重入。
 - **health 有 3 秒缓存。** 顶栏 chip 每 5 秒打一次 `/api/health`，docker inspect 最坏会卡几秒，缓存是为了不拖慢整页。
@@ -236,7 +236,7 @@ OpenCode Go（`opencode.ai`）请求会自动带 `x-opencode-session`（战役�
 
 ## 预算和租约
 
-默认 1000 次调用、1000 万 tokens。模型发送和工具调用各算 1 次调用。Execute 租约 60 分钟。high thinking 单次流式最多约 600 秒，一个片段里多轮模型+Kali 要能在租约内结束。
+默认 1000 次调用、1000 万 tokens。模型发送和工具调用各算 1 次调用。Run 租约默认 `run_lease_ms` = 2 分钟，`heartbeat_ms` = 20 秒续租；控制面锁同样默认 2 分钟，`lease_ttl_ms` = 60 分钟只在旧行缺 `lease_until` 时作为 fallback。high thinking 单次流式最多约 600 秒，靠心跳维持在途租约。
 
 kali_run 回模型的 stdout 预览 50000 字节。`truncated=true` 时用返回的 `artifact_id` 和 `next_offset` 调 `artifact_read`，直到 `truncated=false`。上下文包带最近 20 条 observation。更早的用 `graph_query entity=observations`（默认从最早开始，`offset` 翻页，`order=desc` 从最新开始）。
 

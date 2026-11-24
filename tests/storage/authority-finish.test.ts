@@ -137,6 +137,45 @@ function acceptBlocked(e: Engine, lease: RunLease, submissionId = "fin-1", summa
   assert.equal(res.conflict, false);
 }
 
+function receiptOf(e: Engine, runId: string): Record<string, unknown> {
+  return JSON.parse(String(e.storage.getRun(runId).finish_acceptance_json)) as Record<string, unknown>;
+}
+
+function writeReceipt(e: Engine, runId: string, receipt: unknown): void {
+  e.storage.store.db
+    .prepare("UPDATE task_runs SET finish_acceptance_json = ? WHERE id = ?")
+    .run(JSON.stringify(receipt), runId);
+}
+
+function rejectionReasons(e: Engine, campaignId: string): string[] {
+  return e.storage
+    .list("events", campaignId)
+    .filter((row) => String(row.type) === "run.finish_acceptance_rejected")
+    .map((row) => String((JSON.parse(String(row.payload_json)) as { reason?: unknown }).reason ?? ""));
+}
+
+function expectRejectedOnce(
+  e: Engine,
+  campaignId: string,
+  runId: string,
+  expectedReason: string,
+): void {
+  assert.equal(String(e.storage.getRun(runId).state), "running", "a rejected receipt leaves the run untouched");
+  assert.deepEqual(rejectionReasons(e, campaignId), [expectedReason], "one fail-closed rejection event");
+  assert.equal(e.storage.recoverPendingFinishes(campaignId), 0, "recovery never degrades the receipt to legacy");
+  assert.deepEqual(rejectionReasons(e, campaignId), [expectedReason], "repeated recovery keeps one rejection event");
+}
+
+function acceptedRun(id: string): { e: Engine; lease: RunLease } {
+  const e = boot(id);
+  seedStep(e, id, `${id}-fp`);
+  const ctrl = ctrlFor(e, id);
+  const claimed = e.storage.claimNextStep(id, ctrl, 1)!;
+  const lease = leaseOf(id, claimed);
+  acceptBlocked(e, lease, `${id}-fin`, `${id} accepted`);
+  return { e, lease };
+}
+
 test("DL-1: a superseded worker cannot write checkpoints, world, business or finalization state", () => {
   const e = boot("dl1");
   const id = "dl1";
@@ -620,6 +659,212 @@ test("P2-5: a corrupt receipt fails closed and is never degraded into a legacy p
     .filter((row) => String(row.type) === "run.finish_acceptance_rejected");
   assert.equal(rejections.length, 1, "the integrity fault is audited exactly once");
   e.close();
+});
+
+test("AU08: corrupt receipt shapes fail closed without a legacy fallback", () => {
+  const cases: {
+    name: string;
+    value: (receipt: Record<string, unknown>) => unknown;
+    error: string;
+  }[] = [
+    { name: "non_object", value: () => null, error: "receipt_not_object" },
+    { name: "array", value: () => [], error: "receipt_not_object" },
+    { name: "fence_invalid", value: (r) => ({ ...r, fence: "1" }), error: "receipt_fence_invalid" },
+    {
+      name: "payload_hash_missing",
+      value: (r) => {
+        const x = { ...r };
+        delete x.payload_hash;
+        return x;
+      },
+      error: "receipt_payload_hash_missing",
+    },
+    {
+      name: "submission_missing",
+      value: (r) => {
+        const x = { ...r };
+        delete x.submission_id;
+        return x;
+      },
+      error: "receipt_submission_missing",
+    },
+  ];
+  for (const c of cases) {
+    const id = `au08-${c.name}`;
+    const { e, lease } = acceptedRun(id);
+    try {
+      writeReceipt(e, lease.run_id, c.value(receiptOf(e, lease.run_id)));
+      const applied = e.storage.applyAcceptedFinish(id, lease.run_id, recovery(lease));
+      assert.equal(applied.applied, false, c.name);
+      assert.equal(applied.reason, "finish_receipt_corrupt", c.name);
+      expectRejectedOnce(e, id, lease.run_id, `receipt_corrupt:${c.error}`);
+    } finally {
+      e.close();
+    }
+  }
+});
+
+test("AU10: receipt fence mismatch fails closed and is rejected once", () => {
+  const id = "au10";
+  const { e, lease } = acceptedRun(id);
+  try {
+    const receipt = receiptOf(e, lease.run_id);
+    receipt.fence = Number(receipt.fence) + 1;
+    writeReceipt(e, lease.run_id, receipt);
+    const applied = e.storage.applyAcceptedFinish(id, lease.run_id, recovery(lease));
+    assert.equal(applied.applied, false);
+    assert.equal(applied.reason, "receipt_fence_mismatch");
+    expectRejectedOnce(e, id, lease.run_id, "receipt_fence_mismatch");
+  } finally {
+    e.close();
+  }
+});
+
+test("AU11: receipt controller generation null or mismatched fails closed", () => {
+  // Null receipt generation.
+  {
+    const id = "au11-null";
+    const { e, lease } = acceptedRun(id);
+    try {
+      const receipt = receiptOf(e, lease.run_id);
+      receipt.controller_generation = null;
+      writeReceipt(e, lease.run_id, receipt);
+      const applied = e.storage.applyAcceptedFinish(id, lease.run_id, recovery(lease));
+      assert.equal(applied.applied, false);
+      assert.equal(applied.reason, "receipt_generation_missing");
+      expectRejectedOnce(e, id, lease.run_id, "receipt_generation_missing");
+    } finally {
+      e.close();
+    }
+  }
+  // Numeric mismatch.
+  {
+    const id = "au11-mismatch";
+    const { e, lease } = acceptedRun(id);
+    try {
+      const receipt = receiptOf(e, lease.run_id);
+      receipt.controller_generation = Number(receipt.controller_generation) + 1;
+      writeReceipt(e, lease.run_id, receipt);
+      const applied = e.storage.applyAcceptedFinish(id, lease.run_id, recovery(lease));
+      assert.equal(applied.applied, false);
+      assert.equal(applied.reason, "receipt_generation_mismatch");
+      expectRejectedOnce(e, id, lease.run_id, "receipt_generation_mismatch");
+    } finally {
+      e.close();
+    }
+  }
+  // A run row with a NULL generation is not a match either.
+  {
+    const id = "au11-run-null";
+    const { e, lease } = acceptedRun(id);
+    try {
+      e.storage.store.db.prepare("UPDATE task_runs SET controller_generation = NULL WHERE id = ?").run(lease.run_id);
+      const applied = e.storage.applyAcceptedFinish(id, lease.run_id, recovery(lease));
+      assert.equal(applied.applied, false);
+      assert.equal(applied.reason, "receipt_generation_missing");
+      expectRejectedOnce(e, id, lease.run_id, "receipt_generation_missing");
+    } finally {
+      e.close();
+    }
+  }
+});
+
+test("AU12: receipt owner empty or mismatched fails closed", () => {
+  // Empty receipt owner.
+  {
+    const id = "au12-empty";
+    const { e, lease } = acceptedRun(id);
+    try {
+      const receipt = receiptOf(e, lease.run_id);
+      receipt.owner = "";
+      writeReceipt(e, lease.run_id, receipt);
+      const applied = e.storage.applyAcceptedFinish(id, lease.run_id, recovery(lease));
+      assert.equal(applied.applied, false);
+      assert.equal(applied.reason, "receipt_owner_missing");
+      expectRejectedOnce(e, id, lease.run_id, "receipt_owner_missing");
+    } finally {
+      e.close();
+    }
+  }
+  // Non-empty mismatch.
+  {
+    const id = "au12-mismatch";
+    const { e, lease } = acceptedRun(id);
+    try {
+      const receipt = receiptOf(e, lease.run_id);
+      receipt.owner = "other-owner";
+      writeReceipt(e, lease.run_id, receipt);
+      const applied = e.storage.applyAcceptedFinish(id, lease.run_id, recovery(lease));
+      assert.equal(applied.applied, false);
+      assert.equal(applied.reason, "receipt_owner_mismatch");
+      expectRejectedOnce(e, id, lease.run_id, "receipt_owner_mismatch");
+    } finally {
+      e.close();
+    }
+  }
+  // Empty run owner is not a match either.
+  {
+    const id = "au12-run-empty";
+    const { e, lease } = acceptedRun(id);
+    try {
+      e.storage.store.db.prepare("UPDATE task_runs SET lease_owner = '' WHERE id = ?").run(lease.run_id);
+      const applied = e.storage.applyAcceptedFinish(id, lease.run_id, recovery(lease));
+      assert.equal(applied.applied, false);
+      assert.equal(applied.reason, "receipt_owner_missing");
+      expectRejectedOnce(e, id, lease.run_id, "receipt_owner_missing");
+    } finally {
+      e.close();
+    }
+  }
+});
+
+test("AU13: receipt submission id or payload hash mismatch fails closed", () => {
+  // Receipt submission differs from task_runs.finish_submission_id.
+  {
+    const id = "au13-submission";
+    const { e, lease } = acceptedRun(id);
+    try {
+      const receipt = receiptOf(e, lease.run_id);
+      receipt.submission_id = "another-submission";
+      writeReceipt(e, lease.run_id, receipt);
+      const applied = e.storage.applyAcceptedFinish(id, lease.run_id, recovery(lease));
+      assert.equal(applied.applied, false);
+      assert.equal(applied.reason, "receipt_submission_mismatch");
+      expectRejectedOnce(e, id, lease.run_id, "receipt_submission_mismatch");
+    } finally {
+      e.close();
+    }
+  }
+  // The row side differs as well.
+  {
+    const id = "au13-row-submission";
+    const { e, lease } = acceptedRun(id);
+    try {
+      e.storage.store.db.prepare("UPDATE task_runs SET finish_submission_id = 'row-other' WHERE id = ?").run(lease.run_id);
+      const applied = e.storage.applyAcceptedFinish(id, lease.run_id, recovery(lease));
+      assert.equal(applied.applied, false);
+      assert.equal(applied.reason, "receipt_submission_mismatch");
+      expectRejectedOnce(e, id, lease.run_id, "receipt_submission_mismatch");
+    } finally {
+      e.close();
+    }
+  }
+  // Payload hash differs from the stored canonical payload.
+  {
+    const id = "au13-hash";
+    const { e, lease } = acceptedRun(id);
+    try {
+      const receipt = receiptOf(e, lease.run_id);
+      receipt.payload_hash = "0".repeat(64);
+      writeReceipt(e, lease.run_id, receipt);
+      const applied = e.storage.applyAcceptedFinish(id, lease.run_id, recovery(lease));
+      assert.equal(applied.applied, false);
+      assert.equal(applied.reason, "receipt_payload_hash_mismatch");
+      expectRejectedOnce(e, id, lease.run_id, "receipt_payload_hash_mismatch");
+    } finally {
+      e.close();
+    }
+  }
 });
 
 test("P2-6: a recovery_pending step stays conservatively parked; only takeover parks are repaired", () => {

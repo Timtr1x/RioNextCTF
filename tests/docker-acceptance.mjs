@@ -7,11 +7,17 @@
  *  D05  one run cancelled mid-exec; the in-container process group is
  *       confirmed dead; the sibling's exec completes undisturbed
  *
+ * C14 semantics: D05 now reads the split cancel record and requires a v2
+ * identity with container_id, cancel_confirmed=true, no fabricated end record
+ * and a still-unknown evidence query. A cancel confirmation is not an exit
+ * fact. This script has NOT been run in the current environment (Docker
+ * daemon unavailable); do not treat this file as executed evidence.
+ *
  * Uses the locally built rionext-kali image; records the exact image id.
  * Never touches the master keeper. Containers named rionext-acc-* only.
  */
 import { createServer } from "node:http";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -123,13 +129,41 @@ async function main() {
     const sib = await rt.execAsync(opts, "cat", ["../../dev/null"], { timeout_ms: 20_000, executionId: "kali_acc_d05_fast" });
     ctl.abort();
     const slowResult = await slow;
-    const record = JSON.parse(readFileSync(join(dir, "workspace", "acc-d05", ".rionext-ops", "kali_acc_d05_slow.json"), "utf8"));
+    const opsDir = join(dir, "workspace", "acc-d05", ".rionext-ops");
+    let cancelRecord = null;
+    try {
+      cancelRecord = JSON.parse(readFileSync(join(opsDir, "kali_acc_d05_slow.cancel.json"), "utf8"));
+    } catch {
+      cancelRecord = null;
+    }
+    // C14: cancellation writes a cancel record, never an end record. Evidence
+    // stays unknown because no trusted in-container end fact exists.
+    let evidence = null;
+    let queryError = null;
+    try {
+      evidence = await rt.queryExecution(opts, "kali_acc_d05_slow");
+    } catch (err) {
+      queryError = err instanceof Error ? err.message : String(err);
+    }
+    const hasEnd = existsSync(join(opsDir, "kali_acc_d05_slow.end.json"));
+    const identityOk =
+      Boolean(cancelRecord) &&
+      Number(cancelRecord.format_version) >= 2 &&
+      typeof cancelRecord.container_id === "string" &&
+      cancelRecord.container_id.length > 0;
+    const cancelStateOk =
+      Boolean(cancelRecord) &&
+      cancelRecord.phase === "cancelled" &&
+      cancelRecord.cancel_requested === true &&
+      cancelRecord.execution_id === "kali_acc_d05_slow";
+    const cancelConfirmed = cancelRecord?.cancel_confirmed === true;
+    const evidenceUnknown = queryError === null && evidence?.status === "unknown";
     // the in-container sleep must be gone
     const ps = sh(["exec", name, "sh", "-c", "ps aux | grep -v grep | grep 'sleep 60' || echo gone"]);
     const gone = ps.out.includes("gone");
     note("D05", {
-      ok: sib.code === 0 && gone,
-      detail: `sibling code=${sib.code}; in-container sleep after cancel: ${gone ? "gone" : "STILL RUNNING"}; slow exit code=${slowResult.code}; record phase=${record.phase} cancel_confirmed=${record.cancel_confirmed ?? false}`,
+      ok: sib.code === 0 && gone && cancelStateOk && cancelConfirmed && identityOk && !hasEnd && evidenceUnknown,
+      detail: `sibling code=${sib.code}; in-container sleep after cancel: ${gone ? "gone" : "STILL RUNNING"}; slow exit code=${slowResult.code}; cancel_state=${cancelStateOk ? "ok" : "BAD"}; cancel_confirmed=${cancelConfirmed}; cancel container_id=${identityOk ? "present" : "MISSING"}; end record=${hasEnd ? "PRESENT (bad)" : "absent"}; query after cancel=${queryError ? `ERROR: ${queryError}` : evidence.status}${evidence?.status === "unknown" && evidence.reason ? ` (${evidence.reason})` : ""}`,
     });
   }
 
@@ -186,6 +220,7 @@ async function main() {
   for (const n of names) sh(["rm", "-f", n]);
   rmSync(dir, { recursive: true, force: true });
   report.finished_at = new Date().toISOString();
+  mkdirSync(join(process.cwd(), "work"), { recursive: true });
   writeFileSync(join(process.cwd(), "work", "docker-acceptance.json"), JSON.stringify(report, null, 2));
   const failed = Object.entries(report.checks).filter(([, v]) => v.ok === false);
   console.log(failed.length ? `FAILED: ${failed.map(([k]) => k).join(",")}` : "all real-Docker checks passed");

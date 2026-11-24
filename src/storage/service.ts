@@ -1767,17 +1767,41 @@ export class StorageService {
       this.recordFinishAcceptanceRejection(campaignId, runId, "receipt_fence_mismatch");
       return { applied: false, reason: "receipt_fence_mismatch" };
     }
+    // A missing/null generation or an empty owner is not "consistent by
+    // default": the receipt is supposed to be the immutable identity snapshot,
+    // so both sides must be present and equal before it can be applied.
+    const receiptGeneration = receipt.controller_generation;
+    const runGeneration = run.controller_generation == null ? null : Number(run.controller_generation);
     if (
-      receipt.controller_generation != null &&
-      run.controller_generation != null &&
-      Number(receipt.controller_generation) !== Number(run.controller_generation)
+      receiptGeneration == null ||
+      !Number.isSafeInteger(receiptGeneration) ||
+      runGeneration == null ||
+      !Number.isSafeInteger(runGeneration)
     ) {
+      this.recordFinishAcceptanceRejection(campaignId, runId, "receipt_generation_missing");
+      return { applied: false, reason: "receipt_generation_missing" };
+    }
+    if (receiptGeneration !== runGeneration) {
       this.recordFinishAcceptanceRejection(campaignId, runId, "receipt_generation_mismatch");
       return { applied: false, reason: "receipt_generation_mismatch" };
     }
-    if (receipt.owner && run.lease_owner && receipt.owner !== String(run.lease_owner)) {
+    const receiptOwner = typeof receipt.owner === "string" ? receipt.owner.trim() : "";
+    const runOwner = typeof run.lease_owner === "string" ? String(run.lease_owner).trim() : "";
+    if (!receiptOwner || !runOwner) {
+      this.recordFinishAcceptanceRejection(campaignId, runId, "receipt_owner_missing");
+      return { applied: false, reason: "receipt_owner_missing" };
+    }
+    if (receiptOwner !== runOwner) {
       this.recordFinishAcceptanceRejection(campaignId, runId, "receipt_owner_mismatch");
       return { applied: false, reason: "receipt_owner_mismatch" };
+    }
+    // The submission id is part of the receipt/row identity; a row whose
+    // finish_submission_id was changed (or a receipt carrying another
+    // submission) must not be applied.
+    const rowSubmission = run.finish_submission_id == null ? "" : String(run.finish_submission_id);
+    if (!receipt.submission_id || !rowSubmission || receipt.submission_id !== rowSubmission) {
+      this.recordFinishAcceptanceRejection(campaignId, runId, "receipt_submission_mismatch");
+      return { applied: false, reason: "receipt_submission_mismatch" };
     }
     const storedPayload = fromJson<FinishPayload>(
       String(run.finish_payload_json),

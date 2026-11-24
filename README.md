@@ -103,9 +103,28 @@ RIONEXT_MAX_CONCURRENT_EXECUTE=2 rionext run --spec task.json --workers 2
 - 宿主上限来自统一运行配置：CLI flags > `RIONEXT_MAX_CONCURRENT_EXECUTE` > `<data-dir>/runtime.json`（白名单字段，不存密钥）> 默认 1。模型在途上限同理：`--max-inflight-model-calls` / `RIONEXT_MAX_INFLIGHT_MODEL_CALLS` / runtime.json，默认 8，整个进程共享一个信号量。
 - 请求大于宿主上限不报错，状态页的 `execution_capacity` 显示"请求 2 · 生效 1 · 宿主上限 1"和等待原因；`provider_capacity` 显示本进程模型在途/排队。
 
-调度是"边界复核"：Decide 只在没有 Execute 在跑时规划（存储层互斥）；最多 N 个片段并行；新输入到达就停止补充新片段，在途片段跑完后复核。每个 Run 有私有工作目录（/workspace/runs/<run-id>）、独立浏览器会话和结果键；取消一个 Worker 只终止它自己的进程组（容器内按持久化 pid 标记确认），同伴与共享容器不受影响。控制权有 generation 围栏：失权 Controller 不能领取、续租、发送或写图。实现细节、不变量与验收映射见 docs/multiworker-stabilization.md 与 docs/multiworker-acceptance.md。
+调度是"边界复核"：Decide 只在没有 Execute 在跑时规划（存储层互斥）；最多 N 个片段并行；新输入到达就停止补充新片段，在途片段跑完后复核。每个 Run 有私有工作目录（/workspace/runs/<run-id>）、独立浏览器会话和结果键；取消一个 Worker 只终止它自己的进程组（容器内按持久化 pid 标记确认），同伴与共享容器不受影响。控制权有 generation 围栏：失权 Controller 不能领取、续租、发送或写图。实现细节、不变量与验收映射见 docs/multiworker-stabilization.md 与 docs/multiworker-acceptance.md；执行生命周期和本次验收见 docs/execution-lifecycle-v1.2.md 与 docs/execution-lifecycle-acceptance.md。
 
-回滚：关闭并行把请求值和宿主上限都设回 1 即可，本轮租约与恢复修复继续生效。已升级 v6 的库不要交给旧二进制写（旧二进制拒绝打开）。
+## 运行配置、异常状态与升级/回滚
+
+`<data-dir>/runtime.json` 只允许两个键，不存密钥：
+
+```json
+{ "max_concurrent_execute": 2, "max_inflight_model_calls": 8 }
+```
+
+优先级是 CLI flags > 环境变量 > runtime.json > 默认值（1 和 8）。未知键、坏 JSON、非正整数都会让启动失败，不会静默回退。进程内只解析一次；改了文件要重启，CLI、Web 和 contest 才能看到新值。整个进程共享一个模型在途信号量，slots × workers 不会绕过上限。
+
+异常状态先看账再动手：
+
+- invocation 的 `uncertain` + `liability`：外部效果未知，预算责任保留。用 `reconcile` 做受审计裁决；`acknowledged_unknown` 仍会挡住普通收口。
+- `legacy_review`：旧账冲突或没有 ledger，不自动重算。先 `audit`，再 `reconcile --verdict ... --basis ...`。
+- 战役被 park 成 `blocked`：通常因为有 `legacy_review`、未闭合预算或未解决 `uncertain`；处理完再 `resume`。
+- `run.finish_submitted` 没有 `run.finished`：finish 已接收但未应用。看 `run.finish_archived`（后继接管/保守停放）或 `run.finish_acceptance_rejected`（receipt 身份/哈希不一致）。
+- run `lease_expired`：旧 worker 已无权写或发送，等恢复接管；不要把旧 run 手工改回 running。
+
+库现在是 schema v7（invocation revision/budget phase、finish receipt、ledger details）。升级是事务内、可重入的；高于本二进制版本的库会被拒绝打开。`audit` 用 SQLite 只读连接，不跑迁移、不改业务表，但可能创建 WAL 侧文件，所以数据目录要可写；只读介质用离线副本。回滚分两步：先把 workers 和宿主上限设回 1（单次结算和恢复修复保留）；要退回旧二进制，先处理未决 invocation 并恢复升级前的一致性备份。有 WAL 时不能只复制主数据库文件。详细规则在 docs/ops.md 的「未闭合预算、legacy_review 与 blocked 战役」「旧账审计（只读）」「故障演练与回滚演练」。
+
 
 ## 验收策略与完成语义
 

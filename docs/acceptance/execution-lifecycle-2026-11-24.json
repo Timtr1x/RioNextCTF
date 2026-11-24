@@ -1,0 +1,763 @@
+{
+  "schema": "rionext-execution-lifecycle-acceptance/v1",
+  "campaign": "C17",
+  "protocol_doc": "docs/execution-lifecycle-v1.2.md",
+  "acceptance_doc": "docs/execution-lifecycle-acceptance.md",
+  "commit": {
+    "placeholder": "<FILL_BY_MAIN_AGENT>",
+    "baseline_head": "c49a97b055bbecc50516ff4021a58134a962e31c",
+    "working_tree_dirty": true,
+    "dirty_files": [
+      "README.md",
+      "docs/multiworker-benchmark.md",
+      "docs/ops.md",
+      "docs/execution-lifecycle-v1.2.md",
+      "docs/execution-lifecycle-acceptance.md",
+      "docs/acceptance/execution-lifecycle-2026-11-24.json",
+      "tests/docker-acceptance.mjs",
+      "src/storage/service.ts",
+      "tests/storage/authority-finish.test.ts"
+    ],
+    "working_tree_sha256_at_capture": {
+      "src/provider/transform.ts": "291951e2f56ae1f7d737238d2bcb310977f04617f768f4a502f84b2b7296ff7e",
+      "src/tools/kali-adapter.ts": "c03ef4a5caefebac1d2e0a536a49f1c00afcc6f3229b75732271f3fc772de14a",
+      "src/tools/kali-runtime.ts": "14a3624525f33d31a067f2bd20dce0131c3100eb792c2eb52715d803bfd1ae7c",
+      "tests/kali/exec-record.test.ts": "ad82ee1756a58e8bf318bd574ae777a0aa1ea09653aac5f61ea9636a24373111",
+      "tests/kali/isolation.test.ts": "4d14088571b8ef9ceb40759077cac29a7034b52473fe0aae6959fbdc78e3250e",
+      "tests/kali/execution-evidence.test.ts": "8734964e3cc19175b92d12f0500fb2670564e4beafd121000146e8b77b585e18",
+      "tests/kali/wrapper-linux.test.ts": "19146f97cc74812f5e71bc0498e006fd39a963c90ee406bd5096a825718243cf",
+      "src/storage/service.ts": "463549008b855bde26ef1ecd19933afa57f644049083940bbdcc67de48a5a7f6",
+      "tests/storage/authority-finish.test.ts": "9dbab15f529543d573726fa95d120de305c8a0c07f4c4a0a47081bdad4b3af94"
+    },
+    "note": "HEAD c49a97b055bbecc50516ff4021a58134a962e31c contains C14. The recorded hashes cover the six C14 files, src/provider/transform.ts, and the receipt hardening in src/storage/service.ts plus tests/storage/authority-finish.test.ts. The latter two are uncommitted working-tree files. The main agent must fill the final commit SHA."
+  },
+  "environment": {
+    "date": "2026-11-24",
+    "os": "win32 10.0.26200 x64",
+    "shell": "Git Bash",
+    "cwd": "D:/coding/RioNextCTF",
+    "node": "v24.12.0",
+    "npm": "11.6.2",
+    "git": "2.52.0.windows.1",
+    "docker": {
+      "available": false,
+      "client_version": "29.4.0",
+      "exit_code": 1,
+      "command": "docker info --format '{{.ServerVersion}} {{.OSType}} {{.Architecture}}'",
+      "error": "failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine; check if the path is correct and if the daemon is running: open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified."
+    },
+    "wsl": {
+      "distributions": [
+        {
+          "name": "docker-desktop",
+          "state": "Stopped",
+          "version": 2
+        }
+      ],
+      "linux_node": false,
+      "note": "Only the docker-desktop WSL distro exists, it is stopped, node is absent, and docker info inside it exits 1. WSL cannot substitute for the Linux wrapper integration environment."
+    },
+    "model_credentials": {
+      "used_for_live_call": false,
+      "verified_usable": false,
+      "note": "No model call was made. The paired benchmark remains unverified per task constraint."
+    }
+  },
+  "result": {
+    "overall": "pass_with_external_pending",
+    "run_note": "All durations are from one representative run on this host; they are not benchmark statistics.",
+    "npm_test": {
+      "command": "npm test",
+      "exit_code": 0,
+      "tests": 674,
+      "pass": 666,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 8,
+      "todo": 0,
+      "duration_ms": 23257.7236,
+      "scope": "all Node test files; 8 skipped tests are listed in skip_reason.npm_test_skips"
+    },
+    "targeted_lifecycle_tests": {
+      "command": "node --test dist/tests/gateway/invocation-resolution.test.js dist/tests/gateway/cancel-chain.test.js dist/tests/gateway/lifecycle-audit.test.js dist/tests/storage/authority-finish.test.js dist/tests/storage/rollback-drill.test.js dist/tests/kali/execution-evidence.test.js dist/tests/kali/exec-record.test.js dist/tests/kali/isolation.test.js dist/tests/kali/wrapper-linux.test.js",
+      "exit_code": 0,
+      "tests": 157,
+      "pass": 151,
+      "fail": 0,
+      "skipped": 6,
+      "duration_ms": 3323.0243
+    },
+    "npm_build": {
+      "command": "npm run build",
+      "exit_code": 0,
+      "tsc": "pass",
+      "vite_version": "6.4.3",
+      "modules_transformed": 46,
+      "built_ms": 682,
+      "assets": [
+        "dist/index.html 0.40 kB",
+        "dist/assets/index-BI6YGd3R.css 11.41 kB",
+        "dist/assets/index-BIEP2i-x.js 233.38 kB"
+      ]
+    },
+    "scenario_matrix": {
+      "total": 80,
+      "pass": 80,
+      "pass_indirect": 17,
+      "pending": 0,
+      "skip": 0,
+      "note": "Scenario statuses are separate from npm test skips and from external Docker/Linux checks."
+    },
+    "real_docker": {
+      "status": "pending",
+      "reason": "Docker daemon unavailable: failed to connect to npipe:////./pipe/dockerDesktopLinuxEngine"
+    },
+    "linux_wrapper_integration": {
+      "status": "skip",
+      "reason": "Windows host; only stopped docker-desktop WSL distro without node"
+    },
+    "real_model_benchmark": {
+      "status": "pending",
+      "reason": "No verified usable model credentials; no model call was made"
+    },
+    "npm_test_skips": {
+      "count": 8,
+      "note": "6 Linux wrapper tests + 1 symlink + 1 live provider; not part of the 80-scenario matrix"
+    }
+  },
+  "assertions": {
+    "probes": [
+      {
+        "id": "P1",
+        "name": "identity uniqueness",
+        "result": "pass",
+        "evidence": [
+          "tests/storage/lease-fencing.test.ts",
+          "tests/storage/worker-fence.test.ts",
+          "tests/storage/authority-finish.test.ts",
+          "tests/gateway/invocation-resolution.test.ts"
+        ]
+      },
+      {
+        "id": "P2",
+        "name": "deadline authority",
+        "result": "pass",
+        "evidence": [
+          "tests/storage/authority-finish.test.ts::DL-3",
+          "tests/storage/lease-fencing.test.ts::L07/L08/L15/L16",
+          "tests/gateway/cancel-chain.test.ts::EN04c",
+          "tests/gateway/semaphore.test.ts::S17"
+        ]
+      },
+      {
+        "id": "P3",
+        "name": "unified terminal commit",
+        "result": "pass",
+        "evidence": [
+          "tests/gateway/invocation-resolution.test.ts::IV01-IV20",
+          "tests/gateway/transaction-fault-drill.test.ts"
+        ]
+      },
+      {
+        "id": "P4",
+        "name": "budget phases and conservation",
+        "result": "pass",
+        "evidence": [
+          "tests/gateway/invocation-resolution.test.ts::IV02/IV05-IV19",
+          "tests/storage/migration-v7.test.ts",
+          "tests/gateway/lifecycle-audit.test.ts::VR03/VR04"
+        ]
+      },
+      {
+        "id": "P5",
+        "name": "write authority provenance",
+        "result": "pass",
+        "evidence": [
+          "tests/storage/authority-finish.test.ts::DL-1-DL-4",
+          "tests/storage/worker-fence.test.ts::L09/L10"
+        ]
+      },
+      {
+        "id": "P6",
+        "name": "two-phase finish",
+        "result": "pass",
+        "evidence": [
+          "tests/storage/authority-finish.test.ts::AU-1-AU-6/AU08/AU10-AU13/P2-2/P2-4/P2-5/P2-6/P2-7"
+        ]
+      },
+      {
+        "id": "P7",
+        "name": "Kali execution evidence",
+        "result": "pass_controlled_fake_real_docker_pending",
+        "evidence": [
+          "tests/kali/execution-evidence.test.ts::KP01-KP14",
+          "tests/kali/wrapper-linux.test.ts (6 skipped on Windows)"
+        ]
+      },
+      {
+        "id": "P8",
+        "name": "configuration and limiter",
+        "result": "pass",
+        "evidence": [
+          "tests/contract/entry-config.test.ts::EN09/EN10",
+          "tests/contract/runtime-config.test.ts::U01-U12",
+          "tests/contest/provider-capacity.test.ts::EN07"
+        ]
+      },
+      {
+        "id": "P9",
+        "name": "fault, audit and rollback",
+        "result": "pass_source_level_rollback",
+        "evidence": [
+          "tests/gateway/transaction-fault-drill.test.ts",
+          "tests/gateway/lifecycle-audit.test.ts::VR02-VR04",
+          "tests/cli/audit.test.ts",
+          "tests/storage/rollback-drill.test.ts::VR08"
+        ]
+      }
+    ],
+    "scenarios": {
+      "DL01": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/storage/authority-finish.test.ts::DL-1",
+        "assertion": "13 worker write entries throw lease_lost/stale_fence; trusted system with reason still works"
+      },
+      "DL02": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/storage/authority-finish.test.ts::DL-2",
+        "assertion": "NULL controller generation and pre-v6 row rejected with lease_lost"
+      },
+      "DL03": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/storage/authority-finish.test.ts::DL-3",
+        "assertion": "expired DB deadline rejects checkpoint/world/primaryStop/finalization before recovery"
+      },
+      "DL04": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/storage/authority-finish.test.ts::DL-4",
+        "assertion": "non-env tool allowed before takeover, controller_lost after; expired run returns run_not_live"
+      },
+      "DL05": {
+        "status": "pass",
+        "direct": false,
+        "test": "tests/storage/worker-fence.test.ts::L09 + tests/storage/authority-finish.test.ts::P2-8",
+        "assertion": "model send blocked with controller_lost; provider call count 0"
+      },
+      "DL06": {
+        "status": "pass",
+        "direct": false,
+        "test": "tests/storage/worker-fence.test.ts::P1-02 + L09",
+        "assertion": "expired lease dispatch returns lease_expired; superseded generation sendCount 0"
+      },
+      "DL07": {
+        "status": "pass",
+        "direct": false,
+        "test": "tests/fault/protocol.test.ts::F19 + tests/storage/authority-finish.test.ts::P2-2",
+        "assertion": "stale fence finish not resolved; forged fence throws stale_fence/lease_lost"
+      },
+      "DL08": {
+        "status": "pass",
+        "direct": false,
+        "test": "tests/storage/lease-fencing.test.ts::L03/L04/L05/L06",
+        "assertion": "old generation cannot heartbeat/claim/renew; generation monotonic; old release no effect"
+      },
+      "DL09": {
+        "status": "pass",
+        "direct": false,
+        "test": "tests/storage/lease-fencing.test.ts::L07/L08/L15/L16",
+        "assertion": "expired run cannot revive; now == deadline expired; stale heartbeat never shortens"
+      },
+      "DL10": {
+        "status": "pass",
+        "direct": false,
+        "test": "tests/storage/authority-finish.test.ts::DL-2/P2-8 + tests/storage/lease-fencing.test.ts::L19",
+        "assertion": "NULL generation never valid for worker writes or provider send; pre-v6 run invalid"
+      },
+      "DL11": {
+        "status": "pass",
+        "direct": false,
+        "test": "tests/storage/worker-fence.test.ts::L11/P1-02",
+        "assertion": "old finishRun applied=false; successor step and active_run_id untouched"
+      },
+      "DL12": {
+        "status": "pass",
+        "direct": false,
+        "test": "tests/storage/authority-finish.test.ts::P2-2/AU-4",
+        "assertion": "finish replay after takeover denied; only same canonical payload is duplicate"
+      },
+      "DL13": {
+        "status": "pass",
+        "direct": false,
+        "test": "tests/storage/worker-fence.test.ts::L10",
+        "assertion": "seven business write entries table-driven reject superseded lease"
+      },
+      "DL14": {
+        "status": "pass",
+        "direct": false,
+        "test": "tests/storage/authority-finish.test.ts::DL-1",
+        "assertion": "system write without reason throws authority_reason_required; with reason succeeds"
+      },
+      "AU01": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/storage/authority-finish.test.ts::AU-1",
+        "assertion": "receipt identity/hash stored; recovery applies once; second recovery 0; no duplicate events"
+      },
+      "AU02": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/storage/authority-finish.test.ts::AU-2",
+        "assertion": "stranded lease_expired receipt recovered (1), step repaired, second call 0"
+      },
+      "AU03": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/storage/authority-finish.test.ts::AU-3",
+        "assertion": "archived=true; successor step active_run_id unchanged; run.finish_archived, no run.finished"
+      },
+      "AU04": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/storage/authority-finish.test.ts::AU-4",
+        "assertion": "renewal keeps duplicate=true; different content conflict=true and stored payload unchanged"
+      },
+      "AU05": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/storage/authority-finish.test.ts::AU-5",
+        "assertion": "engine still applies in-lease receipt after deadline lapse before settle"
+      },
+      "AU06": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/storage/authority-finish.test.ts::AU-6",
+        "assertion": "receipt accepted before takeover applies once; second apply already_finished"
+      },
+      "AU07": {
+        "status": "pass",
+        "direct": false,
+        "test": "tests/storage/authority-finish.test.ts::P2-2",
+        "assertion": "forged fence or lost worker replay throws; original payload not replaced"
+      },
+      "AU08": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/storage/authority-finish.test.ts::AU08",
+        "assertion": "non-object, array, invalid fence, missing payload_hash and missing submission all fail closed with one rejection event and no legacy fallback"
+      },
+      "AU09": {
+        "status": "pass",
+        "direct": false,
+        "test": "tests/storage/authority-finish.test.ts::P2-4",
+        "assertion": "apply without recovery/controller throws finish_apply_authority; legacy payload only via recovery sweep"
+      },
+      "AU10": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/storage/authority-finish.test.ts::AU10",
+        "assertion": "receipt fence mismatch returns receipt_fence_mismatch; run untouched; one rejection event"
+      },
+      "AU11": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/storage/authority-finish.test.ts::AU11",
+        "assertion": "null receipt/run generation returns receipt_generation_missing; numeric mismatch returns receipt_generation_mismatch"
+      },
+      "AU12": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/storage/authority-finish.test.ts::AU12",
+        "assertion": "empty receipt/run owner returns receipt_owner_missing; non-empty mismatch returns receipt_owner_mismatch"
+      },
+      "AU13": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/storage/authority-finish.test.ts::AU13",
+        "assertion": "receipt/row submission mismatch returns receipt_submission_mismatch; payload_hash mismatch returns receipt_payload_hash_mismatch"
+      },
+      "AU14": {
+        "status": "pass",
+        "direct": false,
+        "test": "tests/storage/authority-finish.test.ts::P2-6/P2-7",
+        "assertion": "recovery_pending stays parked and archived; decide successor archive emits finish_archived"
+      },
+      "IV01": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/invocation-resolution.test.ts::IV01",
+        "assertion": "budget refusal or ledger failure leaves no invocation row, entry, account delta or prepared event"
+      },
+      "IV02": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/invocation-resolution.test.ts::IV02",
+        "assertion": "canonical reserve key, phase reserved, per-resource before/after details"
+      },
+      "IV03": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/invocation-resolution.test.ts::IV03",
+        "assertion": "deferred return settles once after transport; one final entry"
+      },
+      "IV04": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/invocation-resolution.test.ts::IV04",
+        "assertion": "late throw after reconcile only archives; state stands; one charge"
+      },
+      "IV05": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/invocation-resolution.test.ts::IV05",
+        "assertion": "completed first, stale unknown second keeps reconciled/settled; one final"
+      },
+      "IV06": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/invocation-resolution.test.ts::IV06",
+        "assertion": "unknown->liability then completed->reconciled closes once; liability 0"
+      },
+      "IV07": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/invocation-resolution.test.ts::IV07",
+        "assertion": "failed first wins; late completion archived; no second settlement"
+      },
+      "IV08": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/invocation-resolution.test.ts::IV08",
+        "assertion": "transport failure charges reserve, actual_tokens stays 0, final is reconcile"
+      },
+      "IV09": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/invocation-resolution.test.ts::IV09",
+        "assertion": "success without trustworthy usage falls back to reservation once"
+      },
+      "IV10": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/invocation-resolution.test.ts::IV10",
+        "assertion": "orphan reconciliation plus late success charges only once; late usage archived"
+      },
+      "IV11": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/invocation-resolution.test.ts::IV11",
+        "assertion": "ten recoveries keep one liability and one reservation transition; events deduped"
+      },
+      "IV12": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/invocation-resolution.test.ts::IV12",
+        "assertion": "repeated normal callback after completion only archives"
+      },
+      "IV13": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/invocation-resolution.test.ts::IV13",
+        "assertion": "budget failure rolls back state/revision and parks legacy_review"
+      },
+      "IV14": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/invocation-resolution.test.ts::IV14",
+        "assertion": "calls/tokens/cost conserve across reserve->settle; details before/after correct"
+      },
+      "IV15": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/invocation-resolution.test.ts::IV15",
+        "assertion": "actual above reservation records overrun (3), does not clamp reserve, admission closes"
+      },
+      "IV16": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/invocation-resolution.test.ts::IV16",
+        "assertion": "unclosed reservation blocks completion with unclosed_budget:<id>"
+      },
+      "IV17": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/invocation-resolution.test.ts::IV17",
+        "assertion": "legacy_review never auto-converts; no charge; completion names legacy_review:<id>"
+      },
+      "IV18": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/invocation-resolution.test.ts::IV18",
+        "assertion": "pre-send CAS rejects revived run; provider 0 calls; permit released; one charge"
+      },
+      "IV19": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/invocation-resolution.test.ts::IV19",
+        "assertion": "trusted usage closes liability only; state uncertain; Step unchanged; duplicate no charge"
+      },
+      "IV20": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/invocation-resolution.test.ts::IV20",
+        "assertion": "terminal observer DB failure is caught; semaphore permit still released"
+      },
+      "KP01": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/kali/execution-evidence.test.ts::KP01",
+        "assertion": "missing container without exit and legacy record without identity are unknown"
+      },
+      "KP02": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/kali/execution-evidence.test.ts::KP02",
+        "assertion": "failed/empty/thrown probe unknown; stale cancel_confirmed cleared; no signal"
+      },
+      "KP03": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/kali/execution-evidence.test.ts::KP03",
+        "assertion": "reused container name unknown; no probe, no signal"
+      },
+      "KP04": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/kali/execution-evidence.test.ts::KP04",
+        "assertion": "PID reuse unknown; no signal; cancel not confirmed"
+      },
+      "KP05": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/kali/execution-evidence.test.ts::KP05",
+        "assertion": "TERM then KILL; only reliable dead confirms; cancel writes no end record"
+      },
+      "KP06": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/kali/execution-evidence.test.ts::KP06",
+        "assertion": "killing host CLI writes no end; later container end completes; intent has generation/fence/container_id"
+      },
+      "KP07": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/kali/execution-evidence.test.ts::KP07",
+        "assertion": "foreground launch crash without container record stays unknown; wrapper v2 structure"
+      },
+      "KP08": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/kali/execution-evidence.test.ts::KP08",
+        "assertion": "background wrapper crash has no start/end; collectBackground does not manufacture end"
+      },
+      "KP09": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/kali/execution-evidence.test.ts::KP09",
+        "assertion": "half-written records ignored; concurrent atomic writes leave one complete record; complete end is evidence"
+      },
+      "KP10": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/kali/execution-evidence.test.ts::KP10",
+        "assertion": "generic send throw caches no failed evidence; query stays unknown"
+      },
+      "KP11": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/kali/execution-evidence.test.ts::KP11",
+        "assertion": "shared container name probed; no per-campaign container touched"
+      },
+      "KP12": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/kali/execution-evidence.test.ts::KP12",
+        "assertion": "browser receipt without execution record stays unknown"
+      },
+      "KP13": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/kali/execution-evidence.test.ts::KP13",
+        "assertion": "trusted end outranks liveness/container state; probeCalls 0"
+      },
+      "KP14": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/kali/execution-evidence.test.ts::KP14",
+        "assertion": "no record still issues one bounded probe; unknown confirms nothing and writes no end"
+      },
+      "EN01": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/cancel-chain.test.ts::EN01",
+        "assertion": "queued worker abort leaves queue; no provider call; reserve released"
+      },
+      "EN02": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/cancel-chain.test.ts::EN02",
+        "assertion": "pre-aborted Engine signal handled in Worker.start; no agent/send/listener"
+      },
+      "EN03": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/cancel-chain.test.ts::EN03",
+        "assertion": "grant vs await resume abort releases permit and reserve; provider 0 calls"
+      },
+      "EN04": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/cancel-chain.test.ts::EN04/EN04b/EN04c",
+        "assertion": "sent stream holds slot until termination; provider sees abort; unknown usage charges reserve; deadlines distinct"
+      },
+      "EN05": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/cancel-chain.test.ts::EN05",
+        "assertion": "repeated abort/close idempotent; completed calls leave no signal listeners"
+      },
+      "EN06": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/cancel-chain.test.ts::EN06",
+        "assertion": "terminal observer DB failure contained; slot freed; recoverable"
+      },
+      "EN07": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/contest/provider-capacity.test.ts::EN07",
+        "assertion": "two contest slots x two workers with limit=1 keep provider in-flight at 1"
+      },
+      "EN08": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/web/entry-overlap.test.ts::EN08",
+        "assertion": "Web entry workers=2 host limit=2 produces overlapping execute fragments"
+      },
+      "EN09": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/contract/entry-config.test.ts::EN09 (two tests)",
+        "assertion": "snapshot frozen; control/slot share semaphore; later runtime.json ignored; only instance_id varies"
+      },
+      "EN10": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/contract/entry-config.test.ts::EN10",
+        "assertion": "no runtime.json uses defaults 1/8 across restart; subsequent file gives 2/4"
+      },
+      "VR01": {
+        "status": "pass",
+        "direct": false,
+        "test": "tests/cli/audit.test.ts::CLI audit emits structured JSON and never writes the ledger",
+        "assertion": "read_only=true; JSON and text audits leave write-side snapshots unchanged"
+      },
+      "VR02": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/lifecycle-audit.test.ts::VR02 (two tests)",
+        "assertion": "conflicting history/state/operation/lock/provenance reported; v6 audited read-only without migration"
+      },
+      "VR03": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/lifecycle-audit.test.ts::VR03",
+        "assertion": "negative buckets and conservation failures reported; snapshot unchanged"
+      },
+      "VR04": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/gateway/lifecycle-audit.test.ts::VR04",
+        "assertion": "open invocation responsibilities reconcile to account; delta=-1 reported; no money moved"
+      },
+      "VR05": {
+        "status": "pass",
+        "direct": false,
+        "test": "tests/gateway/lifecycle-audit.test.ts::VR02 + P1 local-tool test",
+        "assertion": "missing finish receipt/execution identity reported; local tool without handle is info, external effect is error"
+      },
+      "VR06": {
+        "status": "pass",
+        "direct": false,
+        "test": "tests/gateway/lifecycle-audit.test.ts::P2 invalid/missing review marker + legacy ambiguity",
+        "assertion": "invalid marker does not mask conflict; ambiguous delta separated from certain mismatch"
+      },
+      "VR07": {
+        "status": "pass",
+        "direct": false,
+        "test": "tests/cli/audit.test.ts::v6 audit + empty/corrupt database",
+        "assertion": "v6 stays schema 6 with no v7 columns; unreadable/missing DB return actionable errors"
+      },
+      "VR08": {
+        "status": "pass",
+        "direct": true,
+        "test": "tests/storage/rollback-drill.test.ts::VR08 (two tests)",
+        "assertion": "v6->v7 with workers=1 keeps single settlement; old v6 Store refuses v7 with schema_too_new"
+      }
+    }
+  },
+  "skip_reason": {
+    "npm_test_skip_count": 8,
+    "npm_test_skips": [
+      {
+        "test": "symlink inputs are refused",
+        "file": "tests/domain/input-manifest.test.ts",
+        "reason": "symlink creation not permitted on this host"
+      },
+      {
+        "tests": [
+          "Linux integration: generated wrapper records a normal foreground exit on a shared root",
+          "Linux integration: background wrapper records its end and collectBackground reads it",
+          "Linux integration: the in-container timeout uses KILL-after and records the watchdog",
+          "Linux integration: a TERM-ignoring child stays unknown until KILL confirms",
+          "Linux integration: a daemonized child in another pgid is found and killed",
+          "Linux integration: start/end write failure never manufactures terminal evidence"
+        ],
+        "file": "tests/kali/wrapper-linux.test.ts",
+        "reason": "process.platform is win32; WSL has only stopped docker-desktop without node, so no Linux integration run"
+      },
+      {
+        "test": "Q09 live ModelGateway settle is skipped unless RIONEXT_LIVE_PROVIDER=1",
+        "file": "tests/p1/live-gateway.test.ts",
+        "reason": "live provider flag/credentials not enabled; no real model call made"
+      }
+    ],
+    "real_docker": {
+      "status": "pending",
+      "reason": "Docker daemon unavailable: failed to connect to npipe:////./pipe/dockerDesktopLinuxEngine. Docker image, container takeover, D03/D03x/D04/D05 and real C14 evidence/cancel checks are pending."
+    },
+    "linux_wrapper": {
+      "status": "skip",
+      "reason": "Only WSL distro is docker-desktop (Stopped), no node inside it; Linux wrapper tests cannot run on this host. This is test-level skip, not a scenario status."
+    },
+    "real_model_benchmark": {
+      "status": "pending",
+      "reason": "No verified usable model credentials were used; paired 1-vs-2 worker benchmark remains unrun and unverified."
+    },
+    "kali_zero_exit_shortcut": {
+      "status": "tested_design_tradeoff",
+      "evidence": "tests/kali/execution-evidence.test.ts::C14-P1-1 p11d asserts normal code 0 without end remains non-pending",
+      "reason": "Covered by a real test; whether trusting host code 0 instead of the end record is acceptable is left to k3 review."
+    }
+  },
+  "pending": [
+    "DOCKER-REAL: rionext-kali image digest and real container D03/D03x/D04/D05",
+    "DOCKER-C14: real wrapper start/end, pid/pgid, TERM->KILL and host-CLI-kill recovery",
+    "BENCHMARK-D08: paired 1-vs-2 worker model benchmark without credentials"
+  ],
+  "skipped": [
+    "LINUX-WRAPPER: six wrapper-linux integration tests skipped on Windows because there is no Linux Node environment"
+  ],
+  "k3_review_items": [
+    "Kali host code 0 without a trusted end record stays non-pending; tested by C14-P1-1 p11d, design tradeoff to review"
+  ],
+  "notes": [
+    "The npm test run includes the uncommitted finish receipt hardening and C17 docs; no failures occurred.",
+    "The historical docs/acceptance/docker-2026-10-15.json is not reused as current Docker evidence.",
+    "Scenario counts: DL 14 (4 direct + 10 indirect), AU 14 (11 direct + 3 indirect), IV 20 direct, KP 14 direct, EN 10 direct, VR 8 (4 direct + 4 indirect).",
+    "Scenario matrix (80) is separate from npm test skips (8) and from external Docker/Linux statuses (pending/skip)."
+  ]
+}
