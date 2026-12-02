@@ -189,6 +189,7 @@ class FakeCampaign {
 
 class FakeRunner implements TSecRunner {
   readonly prepareCalls: string[] = [];
+  readonly prepareIds: string[] = [];
   private readonly campaigns = new Map<string, FakeCampaign>();
   private readonly behavior: StartBehavior;
 
@@ -196,9 +197,10 @@ class FakeRunner implements TSecRunner {
     this.behavior = behavior;
   }
 
-  async prepare(value: TSecChallenge): Promise<PreparedCampaign> {
+  async prepare(value: TSecChallenge, attempt = 0): Promise<PreparedCampaign> {
     this.prepareCalls.push(value.unique_code);
-    const campaignId = tsecCampaignId(value.unique_code);
+    const campaignId = tsecCampaignId(value.unique_code, attempt);
+    this.prepareIds.push(campaignId);
     this.campaign(campaignId);
     return { campaignId, created: true };
   }
@@ -464,7 +466,7 @@ test("dynamic stall policy rotates only after grace when activity is absent", as
   await supervisor.run();
   assert.ok(api.closeCalls.includes("A_STALLED"));
   assert.ok(api.startCalls.includes("Z_NEXT"));
-  assert.ok(supervisor.snapshot().quarantined.includes("A_STALLED"));
+  assert.ok(supervisor.snapshot().deferred.includes("A_STALLED"));
 });
 
 test("dynamic stall policy lets recent activity defer rotation until the hard ceiling", async () => {
@@ -487,5 +489,30 @@ test("dynamic stall policy lets recent activity defer rotation until the hard ce
   await supervisor.run();
   assert.ok(api.closeCalls.includes("A_ACTIVE"));
   assert.ok(api.startCalls.includes("Z_NEXT"));
-  assert.ok(supervisor.snapshot().quarantined.includes("A_ACTIVE"));
+  assert.equal(supervisor.snapshot().quarantined.includes("A_ACTIVE"), false);
+});
+
+test("deferred challenges are retried with a fresh campaign when no fresh candidates remain", async () => {
+  const api = new FakeApi([question("ONLY")]);
+  const runner = new FakeRunner();
+  let now = 0;
+  const supervisor = new TSecSupervisor(options(api, runner, {
+    maxActive: 1,
+    stallTimeoutMs: 100,
+    activityGraceMs: 40,
+    maxStallMs: 1000,
+    hintAfterMs: 100000,
+    now: () => now,
+    sleep: async () => {
+      now += 60;
+      await tick();
+    },
+    maxTicks: 8,
+  }));
+  await supervisor.run();
+  assert.ok(api.startCalls.length >= 2);
+  assert.equal(runner.prepareIds.length >= 2, true);
+  assert.notEqual(runner.prepareIds[0], runner.prepareIds[1]);
+  assert.match(runner.prepareIds[1]!, /_r1$/);
+  assert.equal(supervisor.snapshot().quarantined.includes("ONLY"), false);
 });

@@ -172,6 +172,8 @@ Windows 对应 `.\rionext.cmd` 和 PowerShell 环境变量。凭据只从环境�
 
 `--workers 2 --max-concurrent-execute 2` 表示每题 2 个 Execute worker、每题宿主上限 2；3 题合计最多 6 条并行 Execute，仍受全局模型在途上限约束。`--rotate-after-minutes` 默认 20：运行至少 20 分钟且没有新增正确 flag 时开始评估；`--activity-grace-minutes` 默认 5：若最近 5 分钟仍有新的有效观察/步骤，则继续给时间；`--max-stall-minutes` 默认 40：即使持续活动，连续 40 分钟没有新分数也强制轮换。轮换会取消本地战役、关闭远端容器并把题目放入本次运行的隔离名单，自动尝试下一题。三个值都可独立调整，`--rotate-after-minutes 0` 关闭该兜底策略。
 
+暂缓（deferred）与永久隔离不同：轮换只把题目放入 deferred，其他未完成题优先占用槽位；当没有新的未尝试题可选、且任务未结束也未到总截止时间时，督导会自动重试 deferred 题目。重试使用新的 `_r<N>` campaign，保留平台得分和已接受 flag 记录，不要求恢复已取消的旧战役。`tsecbench status` 会分别显示 deferred 与 quarantined。
+
 提示由全自动策略控制，默认 15 分钟后且每题最多调用一次。`--hint-after-minutes 0` 取消时间门控。提示请求若结果不确定，不自动重试，避免重复扣分。配置 `strategist` 槽后，仅本模式会启用独立的策略 Agent：
 
 ```bash

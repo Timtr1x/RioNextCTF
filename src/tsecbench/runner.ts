@@ -16,16 +16,17 @@ import type { TSecChallenge } from "./api.ts";
 export type TSecKind = Exclude<ChallengeKind, "auto">;
 
 export interface TSecRunner {
-  prepare(question: TSecChallenge): Promise<PreparedCampaign>;
+  prepare(question: TSecChallenge, attempt?: number): Promise<PreparedCampaign>;
   open(campaignId: string): CampaignHandle;
   control(): RunnerControl;
   dispose(): void;
 }
 
-export function tsecCampaignId(uniqueCode: string): string {
-  const slug = uniqueCode.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 30) || "x";
+export function tsecCampaignId(uniqueCode: string, attempt = 0): string {
+  const suffix = attempt > 0 ? `_r${attempt}` : "";
+  const slug = uniqueCode.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, attempt > 0 ? 32 - suffix.length : 30) || "x";
   const hash = createHash("sha256").update(uniqueCode).digest("hex").slice(0, 8);
-  return `camp_t_${slug}_${hash}`;
+  return `camp_t_${slug}_${hash}${suffix}`;
 }
 
 export function inferTSecKind(question: TSecChallenge): TSecKind {
@@ -120,8 +121,8 @@ export class TSecRunnerFactory implements TSecRunner {
 
   private readonly deadlineMs: number | null;
 
-  async prepare(question: TSecChallenge): Promise<PreparedCampaign> {
-    const id = tsecCampaignId(question.unique_code);
+  async prepare(question: TSecChallenge, attempt = 0): Promise<PreparedCampaign> {
+    const id = tsecCampaignId(question.unique_code, attempt);
     const root = join(this.dir, "inputs", id);
     rmSync(root, { recursive: true, force: true });
     mkdirSync(root, { recursive: true });

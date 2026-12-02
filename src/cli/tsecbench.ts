@@ -108,6 +108,7 @@ export async function handleTSecBenchCommand(
       active?: TSecSlotInfo[];
       finished?: TSecSlotInfo[];
       quarantined?: string[];
+      deferred?: string[];
       strategyRationale?: string;
     };
     console.log(`pid ${state.pid} (${state.pid && pidAlive(state.pid) ? "alive" : "gone"}) ticks ${state.ticks ?? 0}`);
@@ -117,6 +118,7 @@ export async function handleTSecBenchCommand(
       console.log(`  ${slot.uniqueCode} ${slot.phase} flags wrong=${slot.wrongAttempts} resets=${slot.resetCount} ${slot.note}`);
     }
     if (state.quarantined?.length) console.log(`quarantined: ${state.quarantined.join(", ")}`);
+    if (state.deferred?.length) console.log(`deferred: ${state.deferred.join(", ")}`);
     return;
   }
 

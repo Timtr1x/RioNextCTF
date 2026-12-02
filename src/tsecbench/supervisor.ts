@@ -13,6 +13,7 @@ export type TSecSlotPhase = "starting" | "waiting_container" | "running" | "subm
 export interface TSecSlotInfo {
   uniqueCode: string;
   campaignId: string;
+  attempt: number;
   phase: TSecSlotPhase;
   startedAt: number;
   wrongAttempts: number;
@@ -32,6 +33,8 @@ interface QuestionRecord {
   progressAt: number | null;
   /** Last meaningful campaign activity timestamp. */
   lastActivityAt: number | null;
+  /** New campaign generation used when a deferred challenge is retried. */
+  attempt: number;
 }
 
 interface PersistedState {
@@ -43,6 +46,7 @@ interface PersistedState {
   active: TSecSlotInfo[];
   finished: TSecSlotInfo[];
   quarantined: string[];
+  deferred: string[];
   records: Record<string, QuestionRecord>;
   awarded: number;
   strategyRationale: string;
@@ -90,6 +94,7 @@ function emptyRecord(): QuestionRecord {
     awarded: 0,
     progressAt: null,
     lastActivityAt: null,
+    attempt: 0,
   };
 }
 
@@ -103,6 +108,7 @@ export class TSecSupervisor {
   private readonly finished: TSecSlotInfo[] = [];
   private readonly records = new Map<string, QuestionRecord>();
   private readonly quarantined = new Set<string>();
+  private readonly deferred = new Set<string>();
   private readonly leased = new Set<string>();
   private readonly resetRequested = new Set<string>();
   private readonly closeRequested = new Set<string>();
@@ -158,11 +164,12 @@ export class TSecSupervisor {
     this.stopped = true;
   }
 
-  snapshot(): { active: TSecSlotInfo[]; finished: TSecSlotInfo[]; quarantined: string[]; seen: number; awarded: number } {
+  snapshot(): { active: TSecSlotInfo[]; finished: TSecSlotInfo[]; quarantined: string[]; deferred: string[]; seen: number; awarded: number } {
     return {
       active: [...this.slots.values()].map((entry) => ({ ...entry.info })),
       finished: this.finished.map((entry) => ({ ...entry })),
       quarantined: [...this.quarantined],
+      deferred: [...this.deferred],
       seen: this.seen.size,
       awarded: [...this.records.values()].reduce((sum, record) => sum + record.awarded, 0),
     };
@@ -229,7 +236,7 @@ export class TSecSupervisor {
       const nextKey = question.container_addr.join("|");
       if (nextKey === scopeKey || !this.slots.has(code)) continue;
       const scope = tsecScope(question);
-      const handle = this.opts.runner.open(tsecCampaignId(code));
+      const handle = this.opts.runner.open(tsecCampaignId(code, this.record(code).attempt));
       try {
         handle.updateConnection(scope.assets, scope.entries, "TSecBench container address changed; use only the current addresses.");
         this.scopeKeys.set(code, nextKey);
@@ -266,6 +273,7 @@ export class TSecSupervisor {
     if (baseMs <= 0 || maxMs <= 0) return;
     const now = this.now();
     for (const [code, slot] of this.slots) {
+      if (this.closeRequested.has(code)) continue;
       if (slot.info.phase === "submitting") continue;
       const record = this.record(code);
       const progressAt = record.progressAt ?? slot.info.startedAt;
@@ -287,7 +295,7 @@ export class TSecSupervisor {
       this.log(
         `rotate ${code}: no_score=${Math.floor(noProgressMs / 1000)}s no_activity=${Math.floor(noActivityMs / 1000)}s`,
       );
-      this.quarantined.add(code);
+      this.deferred.add(code);
       this.closeRequested.add(code);
       this.opts.runner.control().cancel(slot.info.campaignId);
       await this.closeRemote(code);
@@ -329,7 +337,7 @@ export class TSecSupervisor {
       ...input,
       challenges: input.challenges.filter((item) => {
         const code = item.challenge.unique_code;
-        return !this.quarantined.has(code) && !this.closeRequested.has(code);
+        return !this.quarantined.has(code) && !this.closeRequested.has(code) && !this.deferred.has(code);
       }),
     };
 
@@ -345,7 +353,7 @@ export class TSecSupervisor {
       decision = deterministicStrategy(schedulingInput);
     }
     if (!decision) return this.preferredStarts;
-    this.preferredStarts = decision.start.filter((code) => !this.quarantined.has(code) && !this.closeRequested.has(code));
+    this.preferredStarts = decision.start.filter((code) => !this.quarantined.has(code) && !this.closeRequested.has(code) && !this.deferred.has(code));
     this.strategyRationale = decision.rationale;
 
     for (const code of decision.hint) await this.requestHint(code, "strategy_agent");
@@ -386,10 +394,30 @@ export class TSecSupervisor {
       const question = this.seen.get(code);
       if (question && question.container_status === "stopped" && !candidates.includes(question)) candidates.push(question);
     }
+    const hasFreshCandidate = candidates.some((question) => {
+      const code = question.unique_code;
+      return !question.is_completed && !this.slots.has(code) && !this.quarantined.has(code) && !this.closeRequested.has(code) && !this.deferred.has(code);
+    });
+    if (!hasFreshCandidate && this.deferred.size > 0) {
+      const retries = [...this.seen.values()]
+        .filter((question) => this.deferred.has(question.unique_code) && !question.is_completed && !this.slots.has(question.unique_code) && !this.quarantined.has(question.unique_code))
+        .sort((a, b) => a.unique_code.localeCompare(b.unique_code));
+      for (const question of retries) {
+        const code = question.unique_code;
+        this.deferred.delete(code);
+        this.closeRequested.delete(code);
+        const record = this.record(code);
+        record.attempt++;
+        record.progressAt = this.now();
+        record.lastActivityAt = this.now();
+        this.log(`retry deferred ${code} with new campaign attempt ${record.attempt}`);
+        candidates.push(question);
+      }
+    }
     for (const question of candidates) {
       if (free <= 0) break;
       const code = question.unique_code;
-      if (question.is_completed || this.slots.has(code) || this.quarantined.has(code) || this.closeRequested.has(code)) continue;
+      if (question.is_completed || this.slots.has(code) || this.quarantined.has(code) || this.closeRequested.has(code) || this.deferred.has(code)) continue;
       this.startSlot(question);
       reserved.add(code);
       free--;
@@ -402,7 +430,8 @@ export class TSecSupervisor {
     if (record.lastActivityAt == null) record.lastActivityAt = this.now();
     const info: TSecSlotInfo = {
       uniqueCode: question.unique_code,
-      campaignId: tsecCampaignId(question.unique_code),
+      campaignId: tsecCampaignId(question.unique_code, record.attempt),
+      attempt: record.attempt,
       phase: "starting",
       startedAt: this.now(),
       wrongAttempts: 0,
@@ -436,8 +465,18 @@ export class TSecSupervisor {
         question = await this.ensureAvailable(question, info);
         if (this.stopRequested() || this.closeRequested.has(code)) break;
         if (!prepared) {
-          await this.opts.runner.prepare(question);
+          await this.opts.runner.prepare(question, info.attempt);
           prepared = true;
+          if (info.attempt > 0) {
+            const retryHandle = this.opts.runner.open(info.campaignId);
+            try {
+              retryHandle.hint(
+                `Deferred retry attempt ${info.attempt}. Previously accepted flags (do not resubmit): ${this.record(code).acceptedFlags.join(", ") || "none"}. Continue only remaining flag indices.`,
+              );
+            } finally {
+              retryHandle.close();
+            }
+          }
         }
         this.updateScope(question);
         if (this.stopRequested() || this.closeRequested.has(code)) break;
@@ -563,7 +602,7 @@ export class TSecSupervisor {
     const key = question.container_addr.join("|");
     if (this.scopeKeys.get(question.unique_code) === key) return;
     const scope = tsecScope(question);
-    const handle = this.opts.runner.open(tsecCampaignId(question.unique_code));
+    const handle = this.opts.runner.open(tsecCampaignId(question.unique_code, this.record(question.unique_code).attempt));
     try {
       handle.updateConnection(scope.assets, scope.entries, "Current TSecBench addresses installed; old addresses are invalid after close/reset.");
       this.scopeKeys.set(question.unique_code, key);
@@ -831,6 +870,7 @@ export class TSecSupervisor {
         this.records.set(code, { ...emptyRecord(), ...record });
       }
       for (const code of state.quarantined ?? []) this.quarantined.add(code);
+      for (const code of state.deferred ?? []) this.deferred.add(code);
       this.strategyRationale = state.strategyRationale ?? "restored";
     } catch (err) {
       this.log(`state restore failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -849,6 +889,7 @@ export class TSecSupervisor {
       active: snapshot.active,
       finished: this.finished.slice(-50),
       quarantined: snapshot.quarantined,
+      deferred: snapshot.deferred,
       records: Object.fromEntries(this.records),
       awarded: snapshot.awarded,
       strategyRationale: this.strategyRationale,
