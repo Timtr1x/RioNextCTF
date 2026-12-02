@@ -50,7 +50,18 @@ apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
   ripgrep \
   git \
   ca-certificates \
-  curl
+  curl \
+  jq \
+  smbclient \
+  ldap-utils \
+  openssh-client \
+  feroxbuster \
+  mitmproxy
+
+# Optional pentest packages whose Kali rolling package name may vary
+for pkg in seclists netexec; do
+  apt-get -o Acquire::Retries=5 install -y --no-install-recommends "$pkg" || true
+done
 
 mkdir -p /usr/local/bin /opt/kb /opt/nuclei-templates \
   /home/rionext/.config/nuclei /root/.config/nuclei
@@ -60,13 +71,22 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 cd "$TMP"
 
+# Pinned release assets are arch-specific. Pick the native build where the
+# publisher ships one (verified for the pinned versions below); kerbrute
+# v1.0.3 has no arm64 build and stays amd64 (executes via qemu binfmt where
+# the runtime registers it).
+case "$(uname -m)" in
+  aarch64|arm64) PD_ARCH=arm64; DALFOX_ARCH=aarch64; CLOUDFOX_ARCH=arm64 ;;
+  *) PD_ARCH=amd64; DALFOX_ARCH=x86_64; CLOUDFOX_ARCH=amd64 ;;
+esac
+
 # katana v1.7.0 (ProjectDiscovery crawler)
-fetch "https://github.com/projectdiscovery/katana/releases/download/v1.7.0/katana_1.7.0_linux_amd64.zip" katana.zip
+fetch "https://github.com/projectdiscovery/katana/releases/download/v1.7.0/katana_1.7.0_linux_${PD_ARCH}.zip" katana.zip
 unzip -qo katana.zip
 install -m 0755 katana /usr/local/bin/katana
 
 # dalfox v3.2.2 (XSS scanner)
-fetch "https://github.com/hahwul/dalfox/releases/download/v3.2.2/dalfox-v3.2.2-linux-x86_64.tar.gz" dalfox.tgz
+fetch "https://github.com/hahwul/dalfox/releases/download/v3.2.2/dalfox-v3.2.2-linux-${DALFOX_ARCH}.tar.gz" dalfox.tgz
 tar -xzf dalfox.tgz
 DALFOX_BIN=$(find . -maxdepth 2 -type f -name dalfox | head -n 1)
 install -m 0755 "$DALFOX_BIN" /usr/local/bin/dalfox
@@ -76,10 +96,20 @@ fetch "https://github.com/ropnop/kerbrute/releases/download/v1.0.3/kerbrute_linu
 chmod 0755 /usr/local/bin/kerbrute
 
 # cloudfox v2.0.5
-fetch "https://github.com/BishopFox/cloudfox/releases/download/v2.0.5/cloudfox-linux-amd64.zip" cloudfox.zip
+fetch "https://github.com/BishopFox/cloudfox/releases/download/v2.0.5/cloudfox-linux-${CLOUDFOX_ARCH}.zip" cloudfox.zip
 unzip -qo cloudfox.zip
 CLOUDFOX_BIN=$(find . -maxdepth 3 -type f -name cloudfox | head -n 1)
 install -m 0755 "$CLOUDFOX_BIN" /usr/local/bin/cloudfox
+
+# subfinder v2.7.1 (ProjectDiscovery subdomain discovery)
+fetch "https://github.com/projectdiscovery/subfinder/releases/download/v2.7.1/subfinder_2.7.1_linux_${PD_ARCH}.zip" subfinder.zip
+unzip -qo subfinder.zip
+install -m 0755 subfinder /usr/local/bin/subfinder
+
+# interactsh-client v1.2.4 (ProjectDiscovery OAST client)
+fetch "https://github.com/projectdiscovery/interactsh/releases/download/v1.2.4/interactsh-client_1.2.4_linux_${PD_ARCH}.zip" interactsh-client.zip
+unzip -qo interactsh-client.zip
+install -m 0755 interactsh-client /usr/local/bin/interactsh-client
 
 # Nuclei YAML templates (the scanner is useless without these)
 clone1 https://github.com/projectdiscovery/nuclei-templates.git /opt/nuclei-templates
@@ -141,7 +171,7 @@ test -e /opt/kb/HackTricks
 test -e /opt/kb/HackTricks-Cloud
 test -d /opt/kb/Vulnerability-Wiki-PoC/2026
 
-for b in nuclei katana dalfox cloudfox kerbrute chisel httpx-toolkit; do
+for b in nuclei katana dalfox cloudfox kerbrute chisel httpx-toolkit jq smbclient ldapsearch ssh feroxbuster mitmdump subfinder interactsh-client; do
   command -v "$b" >/dev/null
 done
 nuclei -version >/dev/null

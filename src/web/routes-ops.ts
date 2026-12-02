@@ -113,6 +113,8 @@ export function registerOpsRoutes(add: Add, host: EngineHost, tasks: TaskRegistr
       instance_id: cfg.instance_id,
       version: packageVersion(),
       limits: {
+        max_concurrent_execute: cfg.max_concurrent_execute,
+        max_inflight_model_calls: cfg.max_inflight_model_calls,
         max_decide_turns: cfg.max_decide_turns,
         max_execute_turns_per_run: cfg.max_execute_turns_per_run,
         max_tool_calls_per_run: cfg.max_tool_calls_per_run,

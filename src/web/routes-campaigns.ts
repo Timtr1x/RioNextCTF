@@ -46,6 +46,8 @@ function campaignView(host: EngineHost, id: string): Record<string, unknown> {
 
 interface CreateBody {
   url?: string;
+  mode?: "assessment" | "goal_seeking";
+  goal?: string;
   spec?: unknown;
   spec_path?: string;
   input_path?: string;
@@ -59,6 +61,8 @@ interface CreateBody {
   start?: boolean;
   /** Requested execute workers for this campaign (1-8); persists in the spec. */
   workers?: number;
+  bootstrap_first?: boolean;
+  concurrent_decide?: boolean;
 }
 
 function uploadDir(dataDir: string, uploadId: string): string {
@@ -104,25 +108,80 @@ async function createCampaign(ctx: ApiContext): Promise<unknown> {
     throw invalidInput("run_source_conflict", "pass exactly one of url | spec | spec_path | input_path|upload_id");
   }
   const engine = host(ctx).control;
+  const hasMode = body.mode !== undefined && body.mode !== null && (body.mode as string) !== "";
+  const hasGoal = body.goal !== undefined && body.goal !== null && body.goal !== "";
   let loaded: { spec: unknown; seed?: { question: string; method_family: string; fingerprint: string } };
   if (typeof body.url === "string" && body.url !== "") {
-    loaded = { spec: specFromUrl(body.url, ctx.dataDir, body.id) };
-  } else if (body.spec !== undefined && body.spec !== null) {
-    loaded = { spec: body.spec };
-  } else if (typeof body.spec_path === "string" && body.spec_path !== "") {
-    loaded = { spec: JSON.parse(readFileSync(resolve(body.spec_path), "utf8")) as unknown };
+    let mode: "assessment" | "goal_seeking" | undefined;
+    if (hasMode) {
+      if (body.mode !== "assessment" && body.mode !== "goal_seeking") {
+        throw invalidInput("invalid_mode", "mode must be assessment or goal_seeking");
+      }
+      mode = body.mode;
+    }
+    if (body.goal !== undefined && body.goal !== null && typeof body.goal !== "string") {
+      throw invalidInput("invalid_goal", "goal must be a string");
+    }
+    if (hasGoal && mode !== "assessment") {
+      throw invalidInput("goal_requires_assessment", "goal requires mode=assessment");
+    }
+    loaded = {
+      spec: specFromUrl(
+        body.url,
+        ctx.dataDir,
+        body.id,
+        mode !== undefined || hasGoal ? { mode, goal: hasGoal ? body.goal : undefined } : undefined,
+      ),
+    };
   } else {
-    const source = resolveInputSource(ctx, body);
-    loaded = specFromInput(source, ctx.dataDir, body.id);
+    if (hasMode) {
+      throw invalidInput("mode_without_url", "mode only applies to url campaigns");
+    }
+    if (hasGoal) {
+      throw invalidInput("goal_without_url", "goal only applies to url campaigns");
+    }
+    if (body.spec !== undefined && body.spec !== null) {
+      loaded = { spec: body.spec };
+    } else if (typeof body.spec_path === "string" && body.spec_path !== "") {
+      loaded = { spec: JSON.parse(readFileSync(resolve(body.spec_path), "utf8")) as unknown };
+    } else {
+      const source = resolveInputSource(ctx, body);
+      loaded = specFromInput(source, ctx.dataDir, body.id);
+    }
   }
 
-  const spec = loaded.spec as { campaign_id?: string; execution_policy?: { max_execute_workers?: number } };
+  const spec = loaded.spec as {
+    campaign_id?: string;
+    execution_policy?: {
+      max_execute_workers?: number;
+      bootstrap_first?: boolean;
+      concurrent_decide?: boolean;
+    };
+  };
   if (body.workers !== undefined) {
     const n = Number(body.workers);
     if (!Number.isSafeInteger(n) || n < 1 || n > 8) {
       throw invalidInput("workers", `workers must be an integer between 1 and 8, got ${String(body.workers)}`);
     }
-    spec.execution_policy = { ...spec.execution_policy, max_execute_workers: n };
+    if (spec && typeof spec === "object") {
+      spec.execution_policy = { ...spec.execution_policy, max_execute_workers: n };
+    }
+  }
+  if (body.bootstrap_first !== undefined) {
+    if (typeof body.bootstrap_first !== "boolean") {
+      throw invalidInput("invalid_execution_policy", "bootstrap_first must be a boolean");
+    }
+    if (spec && typeof spec === "object") {
+      spec.execution_policy = { ...spec.execution_policy, bootstrap_first: body.bootstrap_first };
+    }
+  }
+  if (body.concurrent_decide !== undefined) {
+    if (typeof body.concurrent_decide !== "boolean") {
+      throw invalidInput("invalid_execution_policy", "concurrent_decide must be a boolean");
+    }
+    if (spec && typeof spec === "object") {
+      spec.execution_policy = { ...spec.execution_policy, concurrent_decide: body.concurrent_decide };
+    }
   }
   let created = false;
   try {

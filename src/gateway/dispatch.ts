@@ -15,7 +15,12 @@ import {
 } from "./invocation-resolution.ts";
 import type { StorageService } from "../storage/service.ts";
 
-export function envLockKeys(campaignId: string, payload: unknown, runId?: string): string[] {
+export function envLockKeys(
+  campaignId: string,
+  payload: unknown,
+  runId?: string,
+  multiWorker = false,
+): string[] {
   const keys = new Set<string>();
   if (isKaliPayload(payload)) {
     // Run-private workspace: no campaign-wide serialization (C4). The shared
@@ -25,7 +30,9 @@ export function envLockKeys(campaignId: string, payload: unknown, runId?: string
     if (typeof url === "string" && url) {
       try {
         const dest = parseDestination(url);
-        if (!isLoopbackHost(dest.host)) keys.add(`target:${dest.host}`);
+        if (!isLoopbackHost(dest.host)) {
+          keys.add(multiWorker ? `target:${dest.host}:${runId ?? "legacy"}` : `target:${dest.host}`);
+        }
       } catch {
         // malformed dest is denied later at egress
       }
@@ -213,7 +220,8 @@ export class DispatchGate {
         execution_handle: desc.handle,
       });
       if (req.envTool) {
-        for (const key of envLockKeys(req.lease.campaign_id, req.payload, req.lease.run_id)) {
+        const multiWorker = (camp.spec.execution_policy?.max_execute_workers ?? 1) > 1;
+        for (const key of envLockKeys(req.lease.campaign_id, req.payload, req.lease.run_id, multiWorker)) {
           if (!this.storage.acquireResourceLock(req.lease.campaign_id, key, inv.id, false)) {
             throw new DomainError("resource_locked", `resource lock held: ${key}`, "denied");
           }

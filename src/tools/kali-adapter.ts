@@ -4,7 +4,7 @@ import { isKnownKaliBin, shouldBackgroundKali } from "./kali-profile.ts";
 import type { KaliStartOpts, KaliRuntime } from "./kali-runtime.ts";
 
 export interface KaliPayload {
-  kind: "kali" | "browser" | "playwright" | "kali_write";
+  kind: "kali" | "browser" | "playwright" | "kali_write" | "traffic_replay";
   bin?: string;
   args?: string[];
   url?: string;
@@ -16,13 +16,38 @@ export interface KaliPayload {
   selector?: string;
   text?: string;
   key?: string;
+  identity?: string;
+  headers?: Record<string, string>;
+  cookies?: Array<{
+    name: string;
+    value: string;
+    url?: string;
+    domain?: string;
+    path?: string;
+    httpOnly?: boolean;
+    secure?: boolean;
+    sameSite?: "Strict" | "Lax" | "None";
+  }>;
+  script?: string;
+  traffic_id?: string;
+  method?: string;
+  body?: string;
+  follow_redirects?: boolean;
   timeout_ms?: number;
 }
 
 export function isKaliPayload(payload: unknown): payload is KaliPayload {
   if (!payload || typeof payload !== "object") return false;
   const p = payload as { kind?: unknown; bin?: unknown; url?: unknown; op?: unknown };
-  if (p.kind === "kali" || p.kind === "browser" || p.kind === "playwright" || p.kind === "kali_write") return true;
+  if (
+    p.kind === "kali" ||
+    p.kind === "browser" ||
+    p.kind === "playwright" ||
+    p.kind === "kali_write" ||
+    p.kind === "traffic_replay"
+  ) {
+    return true;
+  }
   if (p.op === "write") return true;
   return typeof p.bin === "string" && isKnownKaliBin(p.bin);
 }
@@ -71,7 +96,11 @@ export class KaliEffectAdapter implements EffectAdapter {
     const execution_id = `kali_${invocationId}`;
     const opts = this.optsFor(invocationId);
     const receiptEffect =
-      payload.kind === "playwright" || payload.kind === "browser" || payload.kind === "kali_write" || payload.op === "write";
+      payload.kind === "playwright" ||
+      payload.kind === "browser" ||
+      payload.kind === "kali_write" ||
+      payload.kind === "traffic_replay" ||
+      payload.op === "write";
     try {
       let execCall = false;
       const result =
@@ -83,19 +112,33 @@ export class KaliEffectAdapter implements EffectAdapter {
               selector: payload.selector,
               text: payload.text,
               key: payload.key,
+              identity: payload.identity,
+              headers: payload.headers,
+              cookies: payload.cookies,
+              script: payload.script,
               timeout_ms: payload.timeout_ms,
               redirects: payload.redirects,
             })
-          : payload.kind === "kali_write" || payload.op === "write"
-            ? this.runtime.writeWorkspace(opts, String(payload.path ?? ""), String(payload.content ?? ""))
-            : ((execCall = true),
-              this.runtime.exec(opts, String(payload.bin ?? "nmap"), payload.args ?? [], {
-                url: payload.url,
-                redirects: payload.redirects,
+          : payload.kind === "traffic_replay"
+            ? this.runtime.replayTraffic(opts, {
+                traffic_id: payload.traffic_id,
+                method: String(payload.method ?? "GET"),
+                url: String(payload.url ?? ""),
+                headers: payload.headers,
+                body: payload.body,
+                follow_redirects: payload.follow_redirects,
                 timeout_ms: payload.timeout_ms,
-                executionId: execution_id,
-                background: shouldBackgroundKali(String(payload.bin ?? "nmap"), payload.timeout_ms),
-              }));
+              })
+            : payload.kind === "kali_write" || payload.op === "write"
+              ? this.runtime.writeWorkspace(opts, String(payload.path ?? ""), String(payload.content ?? ""))
+              : ((execCall = true),
+                this.runtime.exec(opts, String(payload.bin ?? "nmap"), payload.args ?? [], {
+                  url: payload.url,
+                  redirects: payload.redirects,
+                  timeout_ms: payload.timeout_ms,
+                  executionId: execution_id,
+                  background: shouldBackgroundKali(String(payload.bin ?? "nmap"), payload.timeout_ms),
+                }));
       // An aborted/timed-out/spawn-failed host call is not a terminal result:
       // the container process may still be alive. Nonzero exits and explicit
       // host errors are checked once against the trusted end record. Browser
@@ -131,7 +174,11 @@ export class KaliEffectAdapter implements EffectAdapter {
     const execution_id = `kali_${invocationId}`;
     const opts = this.optsFor(invocationId);
     const receiptEffect =
-      payload.kind === "playwright" || payload.kind === "browser" || payload.kind === "kali_write" || payload.op === "write";
+      payload.kind === "playwright" ||
+      payload.kind === "browser" ||
+      payload.kind === "kali_write" ||
+      payload.kind === "traffic_replay" ||
+      payload.op === "write";
     try {
       let execCall = false;
       const result =
@@ -145,22 +192,40 @@ export class KaliEffectAdapter implements EffectAdapter {
                 selector: payload.selector,
                 text: payload.text,
                 key: payload.key,
+                identity: payload.identity,
+                headers: payload.headers,
+                cookies: payload.cookies,
+                script: payload.script,
                 timeout_ms: payload.timeout_ms,
                 redirects: payload.redirects,
               },
               signal,
             )
-          : payload.kind === "kali_write" || payload.op === "write"
-            ? await this.runtime.writeWorkspaceAsync(opts, String(payload.path ?? ""), String(payload.content ?? ""), signal)
-            : ((execCall = true),
-              await this.runtime.execAsync(opts, String(payload.bin ?? "nmap"), payload.args ?? [], {
-                url: payload.url,
-                redirects: payload.redirects,
-                timeout_ms: payload.timeout_ms,
-                executionId: execution_id,
-                background: shouldBackgroundKali(String(payload.bin ?? "nmap"), payload.timeout_ms),
+          : payload.kind === "traffic_replay"
+            ? await this.runtime.replayTrafficAsync(
+                opts,
+                {
+                  traffic_id: payload.traffic_id,
+                  method: String(payload.method ?? "GET"),
+                  url: String(payload.url ?? ""),
+                  headers: payload.headers,
+                  body: payload.body,
+                  follow_redirects: payload.follow_redirects,
+                  timeout_ms: payload.timeout_ms,
+                },
                 signal,
-              }));
+              )
+            : payload.kind === "kali_write" || payload.op === "write"
+              ? await this.runtime.writeWorkspaceAsync(opts, String(payload.path ?? ""), String(payload.content ?? ""), signal)
+              : ((execCall = true),
+                await this.runtime.execAsync(opts, String(payload.bin ?? "nmap"), payload.args ?? [], {
+                  url: payload.url,
+                  redirects: payload.redirects,
+                  timeout_ms: payload.timeout_ms,
+                  executionId: execution_id,
+                  background: shouldBackgroundKali(String(payload.bin ?? "nmap"), payload.timeout_ms),
+                  signal,
+                }));
       let pending = execCall ? this.execPending(opts, execution_id, result) : isInFlight(result);
       if (!pending && receiptEffect && (result.code !== 0 || !hasStructuredReceipt(result.stdout))) {
         pending = true;
@@ -185,7 +250,11 @@ export class KaliEffectAdapter implements EffectAdapter {
    *  record. A normal attached docker exec that returns code 0 with no host
    *  error keeps the compatibility shortcut: it is treated as settled without
    *  an extra end read. The real wrapper still writes its end record for
-   *  recovery; only failure/abort/unknown paths are forced in flight. */
+   *  recovery; only failure/abort/unknown paths are forced in flight.
+   *  When timedOut is true (e.g. a fast-window scanner exiting 124/137 with a
+   *  trusted v2 .end.json, or a host CLI timeout without .end.json), check
+   *  containerEndStatus so trusted in-container timeouts settle inline while
+   *  host-side timeouts without .end.json remain pending (C14-P1-1). */
   private execPending(
     opts: KaliStartOpts,
     executionId: string,
@@ -199,7 +268,8 @@ export class KaliEffectAdapter implements EffectAdapter {
       spawnFailed?: boolean;
     },
   ): boolean {
-    if (isInFlight(result)) return true;
+    if (result.pending || result.aborted || result.spawnFailed) return true;
+    if (result.timedOut) return this.runtime.containerEndStatus(opts, executionId) == null;
     if (result.code === 0 && !looksLikeHostError(result.stderr)) return false;
     return this.runtime.containerEndStatus(opts, executionId) == null;
   }

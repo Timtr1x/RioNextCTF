@@ -7,3 +7,4 @@
 !pw/package.json
 !pw/pw-daemon.mjs
 !pw/pw-ctl.mjs
+!pw/traffic-proxy.mjs

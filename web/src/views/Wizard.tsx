@@ -11,6 +11,8 @@ type Source = WizardSource;
 interface WzState {
   source: Source;
   url: string;
+  mode: "goal_seeking" | "assessment";
+  goal: string;
   id: string;
   files: File[];
   uploadId: string | null;
@@ -21,11 +23,15 @@ interface WzState {
   hint: string;
   specText: string;
   workers: number;
+  bootstrapFirst: boolean;
+  concurrentDecide: boolean;
 }
 
 const INIT: WzState = {
   source: "url",
   url: "",
+  mode: "goal_seeking",
+  goal: "",
   id: "",
   files: [],
   uploadId: null,
@@ -36,15 +42,26 @@ const INIT: WzState = {
   hint: "",
   specText: "",
   workers: 1,
+  bootstrapFirst: true,
+  concurrentDecide: false,
 };
+
+function initForSource(source: Source): WzState {
+  if (source === "spec") {
+    return { ...INIT, source: "spec", workers: 1, bootstrapFirst: false, concurrentDecide: false };
+  }
+  return { ...INIT, source, workers: 1, bootstrapFirst: true, concurrentDecide: false };
+}
 
 export function Wizard({ onClose, initialSource }: { onClose: () => void; initialSource?: Source | null }): JSX.Element {
   const { toast, toastError, go } = useStore();
   const [step, setStep] = useState(1);
-  const [wz, setWz] = useState<WzState>(() => (initialSource ? { ...INIT, source: initialSource } : INIT));
+  const [wz, setWz] = useState<WzState>(() => (initialSource ? initForSource(initialSource) : INIT));
   const [busy, setBusy] = useState(false);
   const [triage, setTriage] = useState<TriagePreview | null>(null);
   const { data: catalog } = usePoll(() => api.catalog(), 0);
+  const { data: uiCfg } = usePoll(() => api.config(), 0);
+  const hostMaxWorkers = uiCfg?.limits.max_concurrent_execute ?? 1;
   const solver = useMemo(() => {
     const slot = catalog?.slots.find((s) => s.slot === "solver");
     const model = catalog?.models.find((m) => m.id === slot?.model_id);
@@ -55,15 +72,22 @@ export function Wizard({ onClose, initialSource }: { onClose: () => void; initia
   const create = async (): Promise<void> => {
     setBusy(true);
     try {
-      const body: Record<string, unknown> = { start: true };
-      if (wz.workers > 1) body.workers = wz.workers;
+      const body: Parameters<typeof api.createCampaign>[0] = { start: true };
+      const isAssess = wz.source === "url" && wz.mode === "assessment";
       let cli = "";
       if (wz.source === "url") {
         body.url = wz.url.trim();
         if (wz.id.trim()) body.id = wz.id.trim();
-        cli = `rionext run --url ${wz.url.trim()}`;
+        if (isAssess) {
+          body.mode = "assessment";
+          if (wz.goal.trim()) body.goal = wz.goal.trim();
+        }
+        body.workers = wz.workers;
+        body.bootstrap_first = wz.bootstrapFirst;
+        body.concurrent_decide = wz.concurrentDecide;
+        cli = `rionext run --url ${wz.url.trim()}${isAssess ? " --mode assessment" : ""}${isAssess && wz.goal.trim() ? ` --goal "${wz.goal.trim()}"` : ""}`;
       } else if (wz.source === "input") {
-        body.upload_id = wz.uploadId;
+        body.upload_id = wz.uploadId ?? undefined;
         if (wz.id.trim()) body.id = wz.id.trim();
         else if (triage?.campaign_id) body.id = triage.campaign_id;
         if (wz.kind !== "auto") body.kind = wz.kind;
@@ -71,11 +95,23 @@ export function Wizard({ onClose, initialSource }: { onClose: () => void; initia
         if (wz.webUrl.trim()) body.web_url = wz.webUrl.trim();
         if (wz.hint.trim()) body.hint = wz.hint.trim();
         body.label = wz.label;
+        body.workers = wz.workers;
+        body.bootstrap_first = wz.bootstrapFirst;
+        body.concurrent_decide = wz.concurrentDecide;
         cli = `rionext run --input ${wz.label || "附件"}${wz.kind !== "auto" ? ` --kind ${wz.kind}` : ""}${wz.endpoint ? ` --endpoint ${wz.endpoint}` : ""}${wz.webUrl ? ` --web-url ${wz.webUrl}` : ""}${wz.hint ? ` --hint "${wz.hint}"` : ""}`;
       } else {
         body.spec = JSON.parse(wz.specText);
+        if (wz.workers > 1) body.workers = wz.workers;
+        if (wz.bootstrapFirst) body.bootstrap_first = true;
+        if (wz.concurrentDecide) body.concurrent_decide = true;
         cli = "rionext run --spec <json>";
       }
+      const defaultWorkers = isAssess ? 2 : 1;
+      if (wz.workers !== defaultWorkers || wz.workers > 1) cli += ` --workers ${wz.workers}`;
+      if (wz.source !== "spec" && !wz.bootstrapFirst) cli += " --no-bootstrap";
+      else if (wz.source === "spec" && wz.bootstrapFirst) cli += " --bootstrap";
+      if (isAssess && !wz.concurrentDecide) cli += " --no-concurrent-decide";
+      else if (!isAssess && wz.concurrentDecide) cli += " --concurrent-decide";
       const res = await api.createCampaign(body);
       toast(cli, res.created ? "创建并 start；同 id 已存在则续跑" : "战役已存在，续跑同一 id");
       onClose();
@@ -106,7 +142,7 @@ export function Wizard({ onClose, initialSource }: { onClose: () => void; initia
         </div>
         {step === 1 && <Step1 wz={wz} setWz={setWz} triage={triage} setTriage={setTriage} />}
         {step === 2 && <Step2 wz={wz} solver={solver} />}
-        {step === 3 && <Step3 wz={wz} setWz={setWz} solver={solver} triage={triage} />}
+        {step === 3 && <Step3 wz={wz} setWz={setWz} solver={solver} triage={triage} hostMaxWorkers={hostMaxWorkers} />}
         <div className="flex mt">
           {step > 1 ? (
             <button className="ghost" onClick={() => setStep(step - 1)}>
@@ -156,7 +192,34 @@ function Step1({
               type="radio"
               name="wz-src"
               checked={wz.source === v}
-              onChange={() => setWz({ ...wz, source: v })}
+              onChange={() => {
+                if (v === "url") {
+                  const isAssess = wz.mode === "assessment";
+                  setWz({
+                    ...wz,
+                    source: "url",
+                    workers: isAssess ? 2 : 1,
+                    bootstrapFirst: true,
+                    concurrentDecide: isAssess,
+                  });
+                } else if (v === "input") {
+                  setWz({
+                    ...wz,
+                    source: "input",
+                    workers: 1,
+                    bootstrapFirst: true,
+                    concurrentDecide: false,
+                  });
+                } else {
+                  setWz({
+                    ...wz,
+                    source: "spec",
+                    workers: 1,
+                    bootstrapFirst: false,
+                    concurrentDecide: false,
+                  });
+                }
+              }}
               style={{ width: "auto" }}
             />{" "}
             <b>{label.split(" ")[0]}</b> {label.split(" ").slice(1).join(" ")}
@@ -171,17 +234,79 @@ function Step1({
 }
 
 function UrlForm({ wz, setWz }: { wz: WzState; setWz: (w: WzState) => void }): JSX.Element {
+  const switchMode = (mode: "goal_seeking" | "assessment"): void => {
+    if (mode === "assessment") {
+      setWz({
+        ...wz,
+        mode: "assessment",
+        workers: 2,
+        bootstrapFirst: true,
+        concurrentDecide: true,
+      });
+    } else {
+      setWz({
+        ...wz,
+        mode: "goal_seeking",
+        workers: 1,
+        bootstrapFirst: true,
+        concurrentDecide: false,
+      });
+    }
+  };
   return (
     <>
+      <div className="frow">
+        <label>战役模式</label>
+        <div className="flex">
+          <label className="flex" style={{ gap: 4, cursor: "pointer" }}>
+            <input
+              type="radio"
+              name="wz-url-mode"
+              checked={wz.mode === "goal_seeking"}
+              onChange={() => switchMode("goal_seeking")}
+              style={{ width: "auto" }}
+            />
+            <span>夺旗（goal_seeking）</span>
+          </label>
+          <label className="flex" style={{ gap: 4, cursor: "pointer" }}>
+            <input
+              type="radio"
+              name="wz-url-mode"
+              checked={wz.mode === "assessment"}
+              onChange={() => switchMode("assessment")}
+              style={{ width: "auto" }}
+            />
+            <span>渗透评估（assessment）</span>
+          </label>
+        </div>
+      </div>
       <div className="frow">
         <label>目标 URL</label>
         <input value={wz.url} onChange={(e) => setWz({ ...wz, url: e.target.value })} placeholder="http://authorized-target.example/" />
       </div>
+      {wz.mode === "assessment" ? (
+        <div className="frow">
+          <label>评估目标 (--goal)</label>
+          <input
+            value={wz.goal}
+            onChange={(e) => setWz({ ...wz, goal: e.target.value })}
+            placeholder="留空则全面评估；例如：重点测试认证与越权 IDOR"
+          />
+        </div>
+      ) : null}
       <div className="frow">
         <label>战役 id</label>
-        <input value={wz.id} onChange={(e) => setWz({ ...wz, id: e.target.value })} placeholder="留空按 host 生成 camp_<host>" />
+        <input
+          value={wz.id}
+          onChange={(e) => setWz({ ...wz, id: e.target.value })}
+          placeholder={wz.mode === "assessment" ? "留空按 host 生成 camp_<host>-assess" : "留空按 host 生成 camp_<host>"}
+        />
       </div>
-      <div className="mini">solver 槽模型跑；成功条件固定 flag_recovered；scope 自动带 host 与入口 URL；出口按解析 IP 放行。同 URL 再跑续接同 id。</div>
+      <div className="mini">
+        {wz.mode === "assessment"
+          ? "solver 槽模型跑；渗透评估模式默认 2 Worker + bootstrap_first + concurrent_decide，启用全套渗透与流量分析工具，记录结构化 Finding 与覆盖度。"
+          : "solver 槽模型跑；成功条件固定 flag_recovered；scope 自动带 host 与入口 URL；默认开启 bootstrap_first 首轮直探。同 URL 再跑续接同 id。"}
+      </div>
     </>
   );
 }
@@ -480,9 +605,26 @@ function Step2({ wz, solver }: { wz: WzState; solver: string }): JSX.Element {
   );
 }
 
-function Step3({ wz, setWz, solver, triage }: { wz: WzState; setWz: React.Dispatch<React.SetStateAction<WzState>>; solver: string; triage: TriagePreview | null }): JSX.Element {
+function Step3({
+  wz,
+  setWz,
+  solver,
+  triage,
+  hostMaxWorkers,
+}: {
+  wz: WzState;
+  setWz: React.Dispatch<React.SetStateAction<WzState>>;
+  solver: string;
+  triage: TriagePreview | null;
+  hostMaxWorkers: number;
+}): JSX.Element {
   const summary = useMemo(() => {
-    if (wz.source === "url") return { entry: `--url ${wz.url}`, id: wz.id || "按 host 生成" };
+    if (wz.source === "url") {
+      return {
+        entry: `--url ${wz.url}${wz.mode === "assessment" ? " --mode assessment" : ""}${wz.mode === "assessment" && wz.goal.trim() ? ` --goal "${wz.goal.trim()}"` : ""}`,
+        id: wz.id || (wz.mode === "assessment" ? "按 host 生成 (-assess)" : "按 host 生成"),
+      };
+    }
     if (wz.source === "input")
       return {
         entry: `--input ${wz.label}（${wz.files.length} 个文件）${wz.kind !== "auto" ? ` --kind ${wz.kind}` : ""}${wz.endpoint ? ` --endpoint ${wz.endpoint}` : ""}${wz.webUrl ? ` --web-url ${wz.webUrl}` : ""}${wz.hint ? ` --hint "${wz.hint}"` : ""}`,
@@ -504,6 +646,12 @@ function Step3({ wz, setWz, solver, triage }: { wz: WzState; setWz: React.Dispat
         <span className="k">入口</span>
         <span>{summary.entry}</span>
       </div>
+      {wz.source === "url" ? (
+        <div className="kv">
+          <span className="k">模式</span>
+          <span>{wz.mode === "assessment" ? "渗透评估（assessment）" : "夺旗（goal_seeking）"}</span>
+        </div>
+      ) : null}
       <div className="kv">
         <span className="k">战役 id</span>
         <span>{summary.id}</span>
@@ -514,14 +662,54 @@ function Step3({ wz, setWz, solver, triage }: { wz: WzState; setWz: React.Dispat
       </div>
       <div className="kv">
         <span className="k">并行 Worker</span>
-        <span>
+        <span className="flex" style={{ justifyContent: "flex-end" }}>
           <select
+            style={{ width: "auto", minWidth: 160 }}
             value={wz.workers}
             onChange={(e) => setWz((w) => ({ ...w, workers: Number(e.target.value) }))}
           >
-            <option value={1}>1（默认，串行）</option>
-            <option value={2}>2（两个 Execute 并行；受宿主上限与总预算约束）</option>
+            {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
+              <option key={n} value={n}>
+                {n === 1 ? "1（默认，串行）" : `${n}（${n} 个 Execute 并行）`}
+              </option>
+            ))}
           </select>
+          <Tag tone={wz.workers > hostMaxWorkers ? "warn" : "ok"}>宿主上限 {hostMaxWorkers}</Tag>
+        </span>
+      </div>
+      {wz.workers > hostMaxWorkers ? (
+        <div className="banner mt" style={{ flexDirection: "column", alignItems: "flex-start", gap: 4 }}>
+          <div className="t">
+            当前 UI 宿主上限为 {hostMaxWorkers}，实际并行度将被限制在 {hostMaxWorkers}（战役仍会记录请求 {wz.workers} Worker）。
+          </div>
+          <div className="code">
+            提升上限请运行 <code>rionext ui --max-concurrent-execute {wz.workers}</code>，或在{" "}
+            <code>.rionext/runtime.json</code> 中配置{" "}
+            <code>{`{"max_concurrent_execute": ${wz.workers}}`}</code>
+          </div>
+        </div>
+      ) : null}
+      <div className="kv mt">
+        <span className="k">执行策略</span>
+        <span className="flex" style={{ justifyContent: "flex-end" }}>
+          <label className="flex" style={{ gap: 4, cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              style={{ width: "auto" }}
+              checked={wz.bootstrapFirst}
+              onChange={(e) => setWz((w) => ({ ...w, bootstrapFirst: e.target.checked }))}
+            />
+            <span>bootstrap_first（首轮直接 Execute）</span>
+          </label>
+          <label className="flex" style={{ gap: 4, cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              style={{ width: "auto" }}
+              checked={wz.concurrentDecide}
+              onChange={(e) => setWz((w) => ({ ...w, concurrentDecide: e.target.checked }))}
+            />
+            <span>concurrent_decide（Decide 并发重规划）</span>
+          </label>
         </span>
       </div>
       {triage ? (

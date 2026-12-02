@@ -10,15 +10,19 @@
  * summarized as known.
  */
 import { collectFactRefs } from "../domain/predicates.ts";
-import type { ReadSetEntry } from "../domain/types.ts";
+import { extractHypothesisTestSpec } from "../domain/proposals.ts";
+import type { HypothesisTestSpec, ReadSetEntry } from "../domain/types.ts";
 import type { StorageService } from "../storage/service.ts";
 
 export interface ModelFact {
   id: string;
   claim: string;
   state: "known" | "hypothesis" | "disputed" | "stale";
+  fact_key?: string;
   evidence_refs: string[];
   counter_refs: string[];
+  identity_ref?: string;
+  test_criteria?: HypothesisTestSpec;
 }
 
 export interface ModelStep {
@@ -29,6 +33,9 @@ export interface ModelStep {
   method_family?: string;
   next_action?: string;
   last_failure?: string;
+  blocked_reason?: string;
+  expected_observations?: string[];
+  completion_criteria?: string;
 }
 
 export interface ModelFinding {
@@ -36,6 +43,13 @@ export interface ModelFinding {
   claim: string;
   status: string;
   evidence_refs: string[];
+  severity?: string;
+  cwe?: string;
+  cvss?: number;
+  poc_ref?: string;
+  reproduction?: string;
+  scope?: Record<string, unknown>;
+  impact?: string;
 }
 
 export interface ModelGoal {
@@ -77,10 +91,13 @@ interface FactRow {
   id: string;
   revision: number;
   proposition: string;
+  fact_key?: string | null;
   epistemic_status: string;
   validity: string;
   support_refs_json: string;
   counter_refs_json: string;
+  conditions_json?: string | null;
+  identity_ref?: string | null;
 }
 
 interface StepRow {
@@ -92,6 +109,20 @@ interface StepRow {
   method_family: string | null;
   next_action: string | null;
   last_failure: string | null;
+  blocked_reason?: string | null;
+  expected_observations_json?: string | null;
+  completion_criteria?: string | null;
+}
+
+interface FindingRow {
+  id: string;
+  revision?: number;
+  claim: string;
+  status: string;
+  evidence_refs_json?: string;
+  scope_json?: string | null;
+  conditions_json?: string | null;
+  impact?: string | null;
 }
 
 function clip(text: string, cap: number): string {
@@ -107,6 +138,16 @@ function parseRefs(json: string): string[] {
   }
 }
 
+function parsePlainObject(json: string | null | undefined): Record<string, unknown> {
+  if (!json) return {};
+  try {
+    const v = JSON.parse(json) as unknown;
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
 export function projectFact(row: FactRow, detail = false): ModelFact {
   const state: ModelFact["state"] =
     row.validity !== "current"
@@ -116,13 +157,51 @@ export function projectFact(row: FactRow, detail = false): ModelFact {
         : row.epistemic_status === "accepted"
           ? "known"
           : "hypothesis";
-  return {
+  const out: ModelFact = {
     id: row.id,
     claim: detail ? row.proposition : clip(row.proposition, CLAIM_CAP),
     state,
     evidence_refs: parseRefs(row.support_refs_json),
     counter_refs: parseRefs(row.counter_refs_json),
   };
+  if (typeof row.fact_key === "string" && row.fact_key.trim().length > 0) {
+    out.fact_key = row.fact_key.trim();
+  }
+  if (typeof row.identity_ref === "string" && row.identity_ref.trim().length > 0) {
+    out.identity_ref = row.identity_ref.trim();
+  }
+  const spec = extractHypothesisTestSpec(parsePlainObject(row.conditions_json));
+  if (spec) {
+    out.test_criteria = {
+      ...(spec.target_surface ? { target_surface: detail ? spec.target_surface : clip(spec.target_surface, 200) } : {}),
+      ...(spec.confirm_if ? { confirm_if: detail ? spec.confirm_if : clip(spec.confirm_if, 200) } : {}),
+      ...(spec.falsify_if ? { falsify_if: detail ? spec.falsify_if : clip(spec.falsify_if, 200) } : {}),
+    };
+  }
+  return out;
+}
+
+export function projectFinding(row: FindingRow, detail = false): ModelFinding {
+  const out: ModelFinding = {
+    id: row.id,
+    claim: detail ? row.claim : clip(row.claim, CLAIM_CAP),
+    status: row.status,
+    evidence_refs: parseRefs(row.evidence_refs_json ?? "[]"),
+  };
+  const cond = parsePlainObject(row.conditions_json);
+  if (typeof cond.severity === "string" && cond.severity.length > 0) out.severity = cond.severity;
+  if (typeof cond.cwe === "string" && cond.cwe.length > 0) out.cwe = cond.cwe;
+  if (typeof cond.cvss === "number" && Number.isFinite(cond.cvss)) out.cvss = cond.cvss;
+  if (typeof cond.poc_ref === "string" && cond.poc_ref.length > 0) out.poc_ref = cond.poc_ref;
+  if (typeof cond.reproduction === "string" && cond.reproduction.length > 0) {
+    out.reproduction = detail ? cond.reproduction : clip(cond.reproduction, CLAIM_CAP);
+  }
+  const scope = parsePlainObject(row.scope_json);
+  if (Object.keys(scope).length > 0) out.scope = scope;
+  if (typeof row.impact === "string" && row.impact.length > 0) {
+    out.impact = detail ? row.impact : clip(row.impact, CLAIM_CAP);
+  }
+  return out;
 }
 
 export function projectStep(row: StepRow, detail = false): ModelStep {
@@ -135,6 +214,14 @@ export function projectStep(row: StepRow, detail = false): ModelStep {
   if (row.method_family) out.method_family = row.method_family;
   if (row.next_action) out.next_action = detail ? row.next_action : clip(row.next_action, 200);
   if (row.last_failure) out.last_failure = detail ? row.last_failure : clip(row.last_failure, 200);
+  if (row.blocked_reason) out.blocked_reason = detail ? row.blocked_reason : clip(row.blocked_reason, 200);
+  if (detail) {
+    const exp = parseRefs(row.expected_observations_json ?? "[]");
+    if (exp.length > 0) out.expected_observations = exp;
+    if (typeof row.completion_criteria === "string" && row.completion_criteria.trim().length > 0) {
+      out.completion_criteria = row.completion_criteria;
+    }
+  }
   return out;
 }
 
@@ -215,7 +302,7 @@ export function buildModelGraphView(
 
   const stepRows = db
     .prepare(
-      "SELECT id, revision, question, status, priority, method_family, next_action, last_failure FROM steps WHERE campaign_id = ? ORDER BY priority ASC, updated_seq DESC, id ASC",
+      "SELECT id, revision, question, status, priority, method_family, next_action, last_failure, blocked_reason FROM steps WHERE campaign_id = ? ORDER BY priority ASC, updated_seq DESC, id ASC",
     )
     .all(campaignId) as unknown as StepRow[];
   // the whole active frontier fits the soft budget in practice; retired and
@@ -232,7 +319,7 @@ export function buildModelGraphView(
       if (!factById.has(r.id)) factById.set(r.id, r);
     }
   };
-  const sel = `SELECT id, revision, proposition, epistemic_status, validity, support_refs_json, counter_refs_json FROM facts WHERE campaign_id = ?`;
+  const sel = `SELECT id, revision, proposition, fact_key, epistemic_status, validity, support_refs_json, counter_refs_json, conditions_json, identity_ref FROM facts WHERE campaign_id = ?`;
   const linked = linkedFactSelectors(storage, opts.currentStepId ?? null);
   if (linked.ids.length > 0) {
     const marks = linked.ids.map(() => "?").join(",");
@@ -259,15 +346,17 @@ export function buildModelGraphView(
   });
 
   const findingRows = db
-    .prepare("SELECT id, revision, claim, status, evidence_refs_json FROM findings WHERE campaign_id = ? ORDER BY created_seq DESC LIMIT ?")
-    .all(campaignId, FINDING_CAP + 1) as { id: string; revision: number; claim: string; status: string; evidence_refs_json: string }[];
+    .prepare(
+      "SELECT id, revision, claim, status, evidence_refs_json, scope_json, conditions_json, impact FROM findings WHERE campaign_id = ? ORDER BY created_seq DESC LIMIT ?",
+    )
+    .all(campaignId, FINDING_CAP + 1) as unknown as (FindingRow & { revision: number })[];
   const totalFindings = Number(
     (db.prepare("SELECT COUNT(*) AS c FROM findings WHERE campaign_id = ?").get(campaignId) as { c: number }).c,
   );
   const shownFindings = findingRows.slice(0, FINDING_CAP);
   const findings: ModelFinding[] = shownFindings.map((f) => {
     revisions.push({ table: "findings", id: f.id, revision: f.revision });
-    return { id: f.id, claim: clip(f.claim, CLAIM_CAP), status: f.status, evidence_refs: parseRefs(f.evidence_refs_json) };
+    return projectFinding(f);
   });
   {
     const entry = omittedEntry("findings", totalFindings, findings.length);
@@ -324,10 +413,7 @@ export function projectGraphItems(entity: string, items: unknown[]): unknown[] {
     case "steps":
       return items.map((i) => projectStep(i as unknown as StepRow, true));
     case "findings":
-      return items.map((i) => {
-        const r = i as { id: string; claim: string; status: string; evidence_refs_json: string };
-        return { id: r.id, claim: r.claim, status: r.status, evidence_refs: parseRefs(r.evidence_refs_json ?? "[]") };
-      });
+      return items.map((i) => projectFinding(i as unknown as FindingRow, true));
     case "goals":
       return items.map((i) => {
         const r = i as { id: string; statement: string; is_root: number; status: string; parent_id: string | null };

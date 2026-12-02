@@ -63,6 +63,8 @@ export const api = {
   campaign: (id: string) => get<CampaignView>(`/api/campaigns/${encodeURIComponent(id)}`),
   createCampaign: (body: {
     url?: string;
+    mode?: "assessment" | "goal_seeking";
+    goal?: string;
     spec?: unknown;
     spec_path?: string;
     input_path?: string;
@@ -74,6 +76,9 @@ export const api = {
     hint?: string;
     id?: string;
     start?: boolean;
+    workers?: number;
+    bootstrap_first?: boolean;
+    concurrent_decide?: boolean;
   }) => post<{ id: string; created: boolean; state: string; started: boolean }>("/api/campaigns", body),
   start: (id: string) => post(`/api/campaigns/${enc(id)}/start`),
   pause: (id: string) => post(`/api/campaigns/${enc(id)}/pause`),

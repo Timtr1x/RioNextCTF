@@ -1,6 +1,5 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { KALI_BASE_IMAGE, KALI_IMAGE, KALI_KEEPER_NAME, KALI_MASTER_TAG } from "../tools/kali-profile.ts";
@@ -129,7 +128,10 @@ const FIXTURE_SERVER = `const http=require("http");const fs=require("fs");const 
 function runKaliSmoke(rt: KaliRuntime, docker: ProcessDockerCli): unknown {
   const protect = rt.protectMaster();
   const name = "rionext-kali-camp-smoke";
-  const ws = join(tmpdir(), "rionext-kali-smoke", "ws");
+  // Bind-mounted into the container, so it must live on a host path the
+  // Docker VM actually shares (Colima/Lima only share $HOME and the project
+  // tree, not the OS tmpdir). Keep it next to the campaign data instead.
+  const ws = join(process.cwd(), ".rionext-smoke", "ws");
   mkdirSync(ws, { recursive: true });
   writeFileSync(join(ws, "index.html"), FIXTURE_HTML);
   writeFileSync(join(ws, "about.html"), ABOUT_HTML);

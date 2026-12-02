@@ -243,11 +243,14 @@ export interface UiConfig {
   instance_id: string;
   version: string;
   limits: {
+    max_concurrent_execute?: number;
+    max_inflight_model_calls?: number;
     max_decide_turns: number;
     max_execute_turns_per_run: number;
     max_tool_calls_per_run: number;
     max_transient_retries_per_invocation: number;
     lease_ttl_ms: number;
+    run_lease_ms?: number;
     heartbeat_ms: number;
     tool_preview_limit: number;
     finalization: { enabled: boolean; max_output_tokens?: number };

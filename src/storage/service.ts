@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
+import { dirname, join } from "node:path";
 import { isWorkerAuthority, type WriteAuthority } from "../contracts/authority.ts";
 import { DomainError, conflict, denied, invalidInput } from "../domain/errors.ts";
 import { newId, newCorrelationId } from "../domain/ids.ts";
-import { evalPredicate, type FactLookup } from "../domain/predicates.ts";
-import { defaultStepFingerprint, legacyStepFingerprint, parseProposalOps } from "../domain/proposals.ts";
+import { collectFactRefs, evalPredicate, type FactLookup } from "../domain/predicates.ts";
+import { defaultStepFingerprint, extractHypothesisTestSpec, legacyStepFingerprint, parseProposalOps } from "../domain/proposals.ts";
 import { goalClaimReviewable, requiresIndependentGoalVerification } from "../domain/completion.ts";
 import { hashJson } from "../domain/fingerprint.ts";
 import { transitionCampaign, transitionFinding, transitionStep } from "../domain/states.ts";
@@ -52,6 +53,13 @@ import { applyFactVerdict, applyVerification } from "../verification/verdict.ts"
 import { pickFairReadyStep } from "../scheduler/fair.ts";
 import { ArtifactStore, type StoredArtifact } from "./artifacts.ts";
 import { Store, asJson, fromJson, nowIso } from "./db.ts";
+import {
+  TrafficStore,
+  type HttpTrafficInput,
+  type HttpTrafficRecord,
+  type TrafficSearchOpts,
+  type TrafficSearchResult,
+} from "./traffic.ts";
 
 export interface IdempotentResult {
   status: "ok" | "replayed" | "conflict";
@@ -105,10 +113,34 @@ function graphEntityTable(entity: string): string {
 }
 
 export class StorageService {
+  private readonly traffic: TrafficStore;
+
   constructor(
     readonly store: Store,
     readonly artifacts: ArtifactStore,
-  ) {}
+  ) {
+    this.traffic = new TrafficStore(store);
+  }
+
+  private defaultWorkspaceHost(campaignId: string): string | undefined {
+    return this.store.path === ":memory:" ? undefined : join(dirname(this.store.path), "workspace", campaignId);
+  }
+
+  syncTrafficFromWorkspace(campaignId: string, workspaceHost?: string): number {
+    return this.traffic.syncFromWorkspace(campaignId, workspaceHost ?? this.defaultWorkspaceHost(campaignId));
+  }
+
+  recordHttpTraffic(campaignId: string, entry: HttpTrafficInput): HttpTrafficRecord {
+    return this.traffic.record(campaignId, entry);
+  }
+
+  searchHttpTraffic(campaignId: string, opts: TrafficSearchOpts = {}, workspaceHost?: string): TrafficSearchResult {
+    return this.traffic.search(campaignId, opts, workspaceHost ?? this.defaultWorkspaceHost(campaignId));
+  }
+
+  getHttpTraffic(campaignId: string, trafficId: string, workspaceHost?: string): HttpTrafficRecord | null {
+    return this.traffic.get(campaignId, trafficId, workspaceHost ?? this.defaultWorkspaceHost(campaignId));
+  }
 
   close(): void {
     this.store.close();
@@ -905,11 +937,19 @@ export class StorageService {
           asJson(args.artifact_refs),
           now,
           args.subject,
-          args.identity_ref ?? null,
+          typeof args.identity_ref === "string" && args.identity_ref.trim().length > 0 ? args.identity_ref.trim() : null,
           asJson(args.conditions),
           args.env_rev,
           asJson(args.body),
         );
+      this.indexMemoryTx(
+        args.campaign_id,
+        args.subject.startsWith("tool_raw:") ? "tool_trace" : "observation",
+        id,
+        args.run_id,
+        args.subject,
+        typeof args.body === "string" ? args.body : asJson(args.body).replace(/\\[nrt]/g, " "),
+      );
       if (!args.skip_progress) this.bumpProgress(args.campaign_id);
       if (args.request_review !== false) this.markRequested(args.campaign_id, seq);
       return { status: "ok", canonical_ids: { observation_id: id }, seq };
@@ -966,7 +1006,7 @@ export class StorageService {
         epistemic = "proposed";
         submitStatus = "pending_verification";
       }
-      const opposite = this.findOpposite(args.campaign_id, args.proposition, args.fact_key);
+      const opposite = grade === "derived" ? undefined : this.findOpposite(args.campaign_id, args.proposition, args.fact_key);
       if (opposite) {
         epistemic = "disputed";
         this.store.db.prepare("UPDATE facts SET epistemic_status = 'disputed', revision = revision + 1 WHERE id = ?").run(opposite);
@@ -1002,8 +1042,9 @@ export class StorageService {
           asJson(args.conditions),
           args.env_rev ?? null,
           now,
-          args.identity_ref ?? null,
+          typeof args.identity_ref === "string" && args.identity_ref.trim().length > 0 ? args.identity_ref.trim() : null,
         );
+      this.indexMemoryTx(args.campaign_id, "fact", id, args.run_id, args.fact_key ?? "", args.proposition);
       if (grade !== "derived") this.bumpProgress(args.campaign_id);
       if (args.request_review !== false) this.markRequested(args.campaign_id, seq);
       this.recomputeStepReadiness(args.campaign_id);
@@ -1027,7 +1068,13 @@ export class StorageService {
     /** Internal: Decide-applied writes pass false. */
     request_review?: boolean;
     impact?: string;
+    scope?: Record<string, unknown>;
     conditions?: Record<string, unknown>;
+    severity?: string;
+    cwe?: string;
+    cvss?: number;
+    poc_ref?: string;
+    reproduction?: string;
     model_confidence?: number;
     /** Worker writes carry their lease; the write transaction re-verifies it. */
     lease?: RunLease;
@@ -1067,10 +1114,20 @@ export class StorageService {
         id,
         args.submission_id,
       );
+      const scopeObj =
+        args.scope && typeof args.scope === "object" && !Array.isArray(args.scope) ? args.scope : {};
+      const baseConditions =
+        args.conditions && typeof args.conditions === "object" && !Array.isArray(args.conditions) ? args.conditions : {};
+      const mergedConditions: Record<string, unknown> = { ...baseConditions };
+      if (typeof args.severity === "string" && args.severity.trim().length > 0) mergedConditions.severity = args.severity.trim();
+      if (typeof args.cwe === "string" && args.cwe.trim().length > 0) mergedConditions.cwe = args.cwe.trim();
+      if (typeof args.cvss === "number" && Number.isFinite(args.cvss)) mergedConditions.cvss = args.cvss;
+      if (typeof args.poc_ref === "string" && args.poc_ref.trim().length > 0) mergedConditions.poc_ref = args.poc_ref.trim();
+      if (typeof args.reproduction === "string" && args.reproduction.trim().length > 0) mergedConditions.reproduction = args.reproduction;
       this.store.db
         .prepare(
           `INSERT INTO findings(id, campaign_id, schema_version, revision, created_at, created_seq, updated_seq, source_run_id, source_submission_id, claim, scope_json, conditions_json, evidence_refs_json, verification_refs_json, status, dedup_key, impact, confidence_model)
-           VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, '{}', ?, ?, '[]', 'suspected', ?, ?, ?)`,
+           VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'suspected', ?, ?, ?)`,
         )
         .run(
           id,
@@ -1082,12 +1139,21 @@ export class StorageService {
           args.run_id,
           args.submission_id,
           args.claim,
-          asJson(args.conditions ?? {}),
+          asJson(scopeObj),
+          asJson(mergedConditions),
           asJson(args.evidence_refs),
           args.dedup_key,
           args.impact ?? null,
           args.model_confidence != null ? String(args.model_confidence) : null,
         );
+      this.indexMemoryTx(
+        args.campaign_id,
+        "finding",
+        id,
+        args.run_id,
+        args.dedup_key,
+        `${args.claim} ${args.impact ?? ""} ${asJson(scopeObj)} ${asJson(mergedConditions)}`,
+      );
       if (args.request_review !== false) this.markRequested(args.campaign_id, seq);
       return { status: "ok", canonical_ids: { finding_id: id }, seq, extra: { status: "suspected" } };
     });
@@ -1275,7 +1341,7 @@ export class StorageService {
     return this.submit(args.campaign_id, args.producer_id, args.submission_id, args, () => {
       this.assertWriteAuthority(args.campaign_id, args.authority, args.lease, args.run_id);
       const camp = this.getCampaign(args.campaign_id);
-      if (args.read_set && args.read_set.length > 0) {
+      if (!camp.spec.execution_policy?.concurrent_decide && args.read_set && args.read_set.length > 0) {
         const conflictEntry = this.readSetConflicts(args.campaign_id, args.read_set);
         if (conflictEntry) {
           throw conflict("read_set_conflict", "relevant entity revision changed", {
@@ -1306,6 +1372,7 @@ export class StorageService {
         return { status: "ok", canonical_ids: {}, seq, extra: { no_change: true } };
       }
       const ids: Record<string, string> = {};
+      const warnings: Record<string, unknown>[] = [];
       let seq = camp.event_head;
       let material = false;
       // Inner writes inherit the batch's proven authority; a bare system batch
@@ -1316,8 +1383,9 @@ export class StorageService {
           ? { source: "worker", producer: args.run_id, run: args.lease }
           : { source: "system", producer: "applyProposalBatch", reason: "decision_batch_inner_write" });
       for (const op of ops) {
-        seq = this.applyOneOp(args.campaign_id, args.run_id, args.submission_id, op, ids, inheritedAuthority);
-        if (op.op === "propose_step" || op.op === "retire_step" || op.op === "propose_subgoal" || op.op === "retire_subgoal") {
+        const applied = this.applyOneOp(args.campaign_id, args.run_id, args.submission_id, op, ids, warnings, inheritedAuthority);
+        seq = applied.seq;
+        if (applied.material) {
           material = true;
         }
       }
@@ -1335,8 +1403,18 @@ export class StorageService {
           .prepare("UPDATE campaigns SET reviewed_seq = MAX(reviewed_seq, ?), updated_at = ? WHERE id = ?")
           .run(H, nowIso(), args.campaign_id);
       }
-      this.appendEvent(args.campaign_id, "decision.committed", { ops: ops.map((o) => o.op) }, { kind: "worker", id: args.run_id });
-      return { status: "ok", canonical_ids: ids, seq };
+      this.appendEvent(
+        args.campaign_id,
+        "decision.committed",
+        { ops: ops.map((o) => o.op), ...(warnings.length > 0 ? { warnings_count: warnings.length } : {}) },
+        { kind: "worker", id: args.run_id },
+      );
+      return {
+        status: "ok",
+        canonical_ids: ids,
+        seq,
+        ...(warnings.length > 0 ? { extra: { warnings } } : {}),
+      };
     });
   }
 
@@ -1416,7 +1494,7 @@ export class StorageService {
       const maxWorkers = Math.max(1, Math.min(8, camp.spec.execution_policy?.max_execute_workers ?? 1));
       const occupied = this.occupiedExecuteSlotsTx(campaignId);
       if (occupied >= maxWorkers) return null;
-      if (this.liveDecideExistsTx(campaignId)) return null;
+      if (!camp.spec.execution_policy?.concurrent_decide && this.liveDecideExistsTx(campaignId)) return null;
       this.recomputeStepReadiness(campaignId);
       // Skip steps whose declared resources conflict with a running step's.
       // First version: exclusive beats anything on the same key; shared+shared
@@ -1587,9 +1665,11 @@ export class StorageService {
       }
       const camp = this.getCampaign(campaignId);
       if (camp.state === "cancelled" || camp.state === "paused" || camp.state === "completed") return null;
-      // No Decide while any Execute fragment is live or still owes recovery.
+      // No Decide while any Execute fragment is live or still owes recovery
+      // unless concurrent_decide is explicitly enabled on the campaign policy.
       this.revokeExpiredRunsTx(campaignId);
-      if (this.occupiedExecuteSlotsTx(campaignId) > 0) return null;
+      const concurrentDecide = camp.spec.execution_policy?.concurrent_decide === true;
+      if (!concurrentDecide && this.occupiedExecuteSlotsTx(campaignId) > 0) return null;
       const row = this.store.db.prepare("SELECT decide_lock_owner, requested_seq, reviewed_seq FROM campaigns WHERE id = ?").get(campaignId) as
         | { decide_lock_owner: string | null; requested_seq: number; reviewed_seq: number }
         | undefined;
@@ -2351,6 +2431,9 @@ export class StorageService {
         : JSON.stringify(
             applyFactVerdict(this, campaignId, vr.target_id, vr.verdict as "confirmed" | "refuted" | "inconclusive", vr.evidence_refs),
           );
+      if (!findingRow) {
+        this.recomputeStepReadiness(campaignId);
+      }
     } catch (err) {
       // an illegal status transition rejects the verdict but never the finish;
       // genuine storage faults still propagate
@@ -2828,7 +2911,12 @@ export class StorageService {
   ): Record<string, unknown> | null {
     if (filter.runId) {
       const row = this.store.db
-        .prepare("SELECT * FROM checkpoints WHERE campaign_id = ? AND run_id = ? ORDER BY created_at DESC LIMIT 1")
+        .prepare(
+          `SELECT * FROM checkpoints
+           WHERE campaign_id = ? AND run_id = ?
+             AND NOT (json_valid(payload_json) AND json_extract(payload_json, '$.mode') IS 'planner_notes')
+           ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+        )
         .get(campaignId, filter.runId) as Record<string, unknown> | undefined;
       if (row) return row;
     }
@@ -2838,12 +2926,182 @@ export class StorageService {
           `SELECT c.* FROM checkpoints c
            JOIN task_runs r ON r.id = c.run_id
            WHERE c.campaign_id = ? AND r.step_id = ?
-           ORDER BY c.created_at DESC LIMIT 1`,
+             AND NOT (json_valid(c.payload_json) AND json_extract(c.payload_json, '$.mode') IS 'planner_notes')
+           ORDER BY c.created_at DESC, c.rowid DESC LIMIT 1`,
         )
         .get(campaignId, filter.stepId) as Record<string, unknown> | undefined;
       if (row) return row;
     }
     return null;
+  }
+
+  savePlannerNotes(
+    campaignId: string,
+    runId: string,
+    notes: string,
+    authority?: WriteAuthority,
+  ): { id: string } {
+    return this.saveCheckpoint({
+      campaign_id: campaignId,
+      run_id: runId,
+      note: notes,
+      payload: { mode: "planner_notes" },
+      authority,
+    });
+  }
+
+  latestPlannerNotes(campaignId: string): string | null {
+    const row = this.store.db
+      .prepare(
+        `SELECT note FROM checkpoints
+         WHERE campaign_id = ?
+           AND json_valid(payload_json)
+           AND json_extract(payload_json, '$.mode') = 'planner_notes'
+         ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+      )
+      .get(campaignId) as { note: string } | undefined;
+    return row ? String(row.note) : null;
+  }
+
+  private indexMemoryTx(
+    campaignId: string,
+    entityKind: "observation" | "tool_trace" | "fact" | "finding",
+    entityId: string,
+    runId: string | null | undefined,
+    title: string,
+    content: string,
+  ): void {
+    this.store.db
+      .prepare(
+        "INSERT INTO memory_fts(campaign_id, entity_kind, entity_id, run_id, title, content) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(campaignId, entityKind, entityId, runId ?? "", title, content);
+  }
+
+  searchMemory(
+    campaignId: string,
+    opts: {
+      query: string;
+      scope?: "all" | "observations" | "tool_traces" | "facts" | "findings";
+      exclude_run_id?: string;
+      limit?: number;
+    },
+  ): {
+    query: string;
+    total_returned: number;
+    items: {
+      entity_kind: string;
+      entity_id: string;
+      run_id: string;
+      title: string;
+      preview: string;
+    }[];
+  } {
+    const rawQuery = typeof opts.query === "string" ? opts.query.trim() : "";
+    const limit = Math.max(1, Math.min(50, typeof opts.limit === "number" && Number.isFinite(opts.limit) ? Math.floor(opts.limit) : 15));
+    if (!rawQuery) {
+      return { query: rawQuery, total_returned: 0, items: [] };
+    }
+    const scopeKind = (() => {
+      switch (opts.scope) {
+        case "observations":
+          return "observation";
+        case "tool_traces":
+          return "tool_trace";
+        case "facts":
+          return "fact";
+        case "findings":
+          return "finding";
+        default:
+          return null;
+      }
+    })();
+    const excludeRunId =
+      typeof opts.exclude_run_id === "string" && opts.exclude_run_id.trim().length > 0
+        ? opts.exclude_run_id.trim()
+        : null;
+    const tokens = rawQuery.split(/\s+/).filter(Boolean);
+    const ftsQuery = tokens.map((t) => `"${t.replace(/"/g, '""')}"`).join(" ");
+
+    type RawRow = {
+      entity_kind: string;
+      entity_id: string;
+      run_id: string | null;
+      title: string;
+      content: string;
+      snip?: string | null;
+    };
+
+    let rows: RawRow[] = [];
+    try {
+      const where: string[] = ["memory_fts MATCH ?", "campaign_id = ?"];
+      const params: (string | number)[] = [ftsQuery, campaignId];
+      if (scopeKind) {
+        where.push("entity_kind = ?");
+        params.push(scopeKind);
+      }
+      if (excludeRunId) {
+        where.push("COALESCE(run_id, '') != ?");
+        params.push(excludeRunId);
+      }
+      params.push(limit);
+      rows = this.store.db
+        .prepare(
+          `SELECT entity_kind, entity_id, run_id, title, content, snippet(memory_fts, 5, '', '', '...', 64) AS snip
+           FROM memory_fts
+           WHERE ${where.join(" AND ")}
+           ORDER BY bm25(memory_fts)
+           LIMIT ?`,
+        )
+        .all(...params) as RawRow[];
+    } catch {
+      rows = [];
+    }
+
+    if (rows.length === 0) {
+      try {
+        const escapeLike = (s: string): string => s.replace(/[\\%_]/g, (m) => `\\${m}`);
+        const where: string[] = ["campaign_id = ?"];
+        const params: (string | number)[] = [campaignId];
+        if (scopeKind) {
+          where.push("entity_kind = ?");
+          params.push(scopeKind);
+        }
+        if (excludeRunId) {
+          where.push("COALESCE(run_id, '') != ?");
+          params.push(excludeRunId);
+        }
+        for (const tok of tokens) {
+          const pat = `%${escapeLike(tok)}%`;
+          where.push("(title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\')");
+          params.push(pat, pat);
+        }
+        params.push(limit);
+        rows = this.store.db
+          .prepare(
+            `SELECT entity_kind, entity_id, run_id, title, content
+             FROM memory_fts
+             WHERE ${where.join(" AND ")}
+             LIMIT ?`,
+          )
+          .all(...params) as RawRow[];
+      } catch {
+        rows = [];
+      }
+    }
+
+    const items = rows.map((r) => ({
+      entity_kind: String(r.entity_kind ?? ""),
+      entity_id: String(r.entity_id ?? ""),
+      run_id: String(r.run_id ?? ""),
+      title: String(r.title ?? ""),
+      preview: buildMemoryPreview(String(r.content ?? ""), r.snip, tokens),
+    }));
+    return {
+      query: rawQuery,
+      total_returned: items.length,
+      items,
+    };
   }
 
   listHints(campaignId: string, limit = 8): { seq: number; text: string }[] {
@@ -2996,7 +3254,7 @@ export class StorageService {
       case "facts":
         rows = this.store.db
           .prepare(
-            `SELECT id, revision, proposition, fact_key, epistemic_status, source_grade, validity, support_refs_json, counter_refs_json, conditions_json FROM facts WHERE campaign_id = ? ORDER BY created_seq ${dir} LIMIT ? OFFSET ?`,
+            `SELECT id, revision, proposition, fact_key, epistemic_status, source_grade, validity, support_refs_json, counter_refs_json, conditions_json, identity_ref FROM facts WHERE campaign_id = ? ORDER BY created_seq ${dir} LIMIT ? OFFSET ?`,
           )
           .all(campaignId, limit + 1, offset);
         break;
@@ -3014,7 +3272,9 @@ export class StorageService {
         break;
       case "findings":
         rows = this.store.db
-          .prepare(`SELECT id, revision, claim, status, evidence_refs_json, dedup_key FROM findings WHERE campaign_id = ? ORDER BY created_seq ${dir} LIMIT ? OFFSET ?`)
+          .prepare(
+            `SELECT id, revision, claim, status, evidence_refs_json, scope_json, conditions_json, impact, dedup_key FROM findings WHERE campaign_id = ? ORDER BY created_seq ${dir} LIMIT ? OFFSET ?`,
+          )
           .all(campaignId, limit + 1, offset);
         break;
       case "coverage":
@@ -3236,8 +3496,9 @@ export class StorageService {
     submissionId: string,
     op: ProposalOp,
     ids: Record<string, string>,
+    warnings: Record<string, unknown>[],
     authority: WriteAuthority,
-  ): number {
+  ): { seq: number; material: boolean } {
     const camp = this.getCampaign(campaignId);
     const root = this.store.db.prepare("SELECT id FROM goals WHERE campaign_id = ? AND is_root = 1").get(campaignId) as { id: string };
     switch (op.op) {
@@ -3249,14 +3510,24 @@ export class StorageService {
         const already = Number(
           (this.store.db.prepare("SELECT COUNT(*) AS c FROM steps WHERE campaign_id = ? AND source_run_id = ?").get(campaignId, runId) as { c: number }).c,
         );
-        if (already >= 8) return camp.event_head;
+        if (already >= 8) {
+          warnings.push({
+            op: "propose_step",
+            status: "dropped",
+            detail: "max_steps_per_decision_reached",
+            limit: 8,
+            question: step.question.slice(0, 140),
+          });
+          return { seq: camp.event_head, material: false };
+        }
+        const preconditions = step.preconditions ?? { op: "all", of: [] };
         const fp = this.stepFingerprintResolve(campaignId, {
           kind: step.kind,
           methodFamily: step.methodFamily,
           question: step.question,
           goalRefs: step.goalRefs,
           inputRefs: step.inputRefs,
-          preconditions: step.preconditions,
+          preconditions,
           explicit: step.fingerprint,
         });
         const result = this.proposeStepDirect({
@@ -3267,7 +3538,7 @@ export class StorageService {
           question: step.question,
           kind: step.kind,
           goal_refs: step.goalRefs?.length ? step.goalRefs : [root.id],
-          preconditions: step.preconditions ?? { op: "all", of: [] },
+          preconditions,
           method_family: step.methodFamily,
           expected_observations: step.expectedObservations ?? [],
           completion_criteria: step.completionCriteria ?? "observe",
@@ -3279,7 +3550,27 @@ export class StorageService {
           authority,
         });
         Object.assign(ids, result.canonical_ids);
-        return result.seq;
+        if (result.extra?.merged) {
+          warnings.push({
+            op: "propose_step",
+            status: "merged",
+            step_id: result.canonical_ids.step_id,
+            question: step.question.slice(0, 140),
+          });
+        } else if (result.extra?.step_status === "blocked") {
+          const missing = this.missingPreconditionRefs(campaignId, preconditions);
+          warnings.push({
+            op: "propose_step",
+            status: "blocked",
+            step_id: result.canonical_ids.step_id,
+            blocked_reason: "unknown_precondition",
+            ...(missing.keys.length > 0 ? { missing_precondition_keys: missing.keys } : {}),
+            ...(missing.ids.length > 0 ? { missing_precondition_fact_ids: missing.ids } : {}),
+            available_fact_keys: this.availableFactKeys(campaignId),
+            hint: "This step was created blocked and will NOT execute until its precondition facts exist and are accepted. Use empty preconditions { op: 'all', of: [] } or reference an existing/planned fact_key.",
+          });
+        }
+        return { seq: result.seq, material: true };
       }
       case "revise_step_priority": {
         if (typeof op.expected_revision !== "number") {
@@ -3291,7 +3582,7 @@ export class StorageService {
         if (!row) throw invalidInput("step_not_found", "step not found");
         if (row.revision !== op.expected_revision) throw conflict("revision_conflict", "step revision mismatch");
         this.store.db.prepare("UPDATE steps SET priority = ?, revision = revision + 1 WHERE id = ?").run(op.priority, op.step_id);
-        return camp.event_head;
+        return { seq: camp.event_head, material: false };
       }
       case "retire_step": {
         if (typeof op.expected_revision !== "number") {
@@ -3303,7 +3594,8 @@ export class StorageService {
         if (!row) throw invalidInput("step_not_found", "step not found");
         if (row.revision !== op.expected_revision) throw conflict("revision_conflict", "step revision mismatch");
         this.store.db.prepare("UPDATE steps SET status = 'retired', revision = revision + 1, blocked_reason = ? WHERE id = ?").run(op.reason, op.step_id);
-        return this.appendEvent(campaignId, "step.retired", { step_id: op.step_id, reason: op.reason }, { kind: "worker", id: runId }, op.step_id);
+        const seq = this.appendEvent(campaignId, "step.retired", { step_id: op.step_id, reason: op.reason }, { kind: "worker", id: runId }, op.step_id);
+        return { seq, material: true };
       }
       case "propose_subgoal": {
         this.assertEntityCampaign(campaignId, op.parent_id);
@@ -3320,7 +3612,7 @@ export class StorageService {
           )
           .run(id, campaignId, SCHEMA_VERSION, nowIso(), seq, seq, op.statement, op.parent_id, op.success_predicate_ref ?? "none");
         ids[id] = id;
-        return seq;
+        return { seq, material: true };
       }
       case "retire_subgoal": {
         const g = this.store.db.prepare("SELECT is_root, revision FROM goals WHERE id = ? AND campaign_id = ?").get(op.goal_id, campaignId) as
@@ -3331,58 +3623,77 @@ export class StorageService {
         this.store.db
           .prepare("UPDATE goals SET status = 'retired', retired_reason = ?, revision = revision + 1 WHERE id = ?")
           .run(op.reason, op.goal_id);
-        return this.appendEvent(campaignId, "goal.retired", { goal_id: op.goal_id, reason: op.reason }, { kind: "worker", id: runId }, op.goal_id);
+        const seq = this.appendEvent(campaignId, "goal.retired", { goal_id: op.goal_id, reason: op.reason }, { kind: "worker", id: runId }, op.goal_id);
+        return { seq, material: true };
       }
       case "propose_hypothesis": {
-        return this.submitFact({
+        const res = this.submitFact({
           campaign_id: campaignId,
           producer_id: `hyp-${runId}`,
           submission_id: `${submissionId}:hyp:${hashJson(op.proposition)}`,
           run_id: runId,
           proposition: op.proposition,
+          fact_key: op.fact_key,
           support_refs: op.support_refs,
           conditions: op.conditions,
           source_grade: "derived",
           request_review: false,
           authority,
-        }).seq;
+        });
+        if (res.reason === "rejected") {
+          warnings.push({
+            op: "propose_hypothesis",
+            status: "rejected",
+            detail: String(res.extra?.detail ?? "missing_evidence"),
+            missing_refs: this.missingSupportRefs(campaignId, op.support_refs),
+            proposition: op.proposition.slice(0, 140),
+          });
+          return { seq: res.seq, material: false };
+        }
+        const factId = res.canonical_ids.fact_id;
+        if (factId) {
+          ids[factId] = factId;
+          ids.fact_id = factId;
+        }
+        const testSpec = extractHypothesisTestSpec(op.conditions);
+        if (!testSpec?.confirm_if && !testSpec?.falsify_if) {
+          warnings.push({
+            op: "propose_hypothesis",
+            ...(factId ? { fact_id: factId } : {}),
+            warning: "hypothesis_missing_falsification_criteria",
+            hint: "Specify target_surface, confirm_if, and falsify_if so a verify step can decisively confirm or refute this hypothesis.",
+          });
+        }
+        if (factId && op.verify_method) {
+          const verSeq = this.createTargetedVerifyStep(
+            campaignId,
+            runId,
+            submissionId,
+            root.id,
+            { targetId: factId, method: op.verify_method },
+            ids,
+            authority,
+          );
+          return { seq: verSeq, material: true };
+        }
+        return { seq: res.seq, material: false };
       }
       case "request_verification": {
-        // The verify step names its target up front: a verdict later applies to
-        // that target only, never to every pending finding at once.
-        const target = this.store.db
-          .prepare("SELECT revision FROM findings WHERE id = ? AND campaign_id = ?")
-          .get(op.finding_or_fact_id, campaignId) as { revision: number } | undefined;
-        const targetFact = target
-          ? undefined
-          : (this.store.db.prepare("SELECT revision FROM facts WHERE id = ? AND campaign_id = ?").get(op.finding_or_fact_id, campaignId) as
-              | { revision: number }
-              | undefined);
-        const revision = (target ?? targetFact)?.revision;
-        if (revision === undefined) {
-          throw invalidInput("verification_target_missing", `verification target ${op.finding_or_fact_id} not in campaign`);
-        }
-        const result = this.proposeStepDirect({
-          campaign_id: campaignId,
-          producer_id: `ver-${runId}`,
-          submission_id: `${submissionId}:ver:${op.finding_or_fact_id}`,
-          run_id: runId,
-          question: `verify ${op.finding_or_fact_id} via ${op.method}`,
-          kind: "verify",
-          goal_refs: [root.id],
-          preconditions: { op: "all", of: [] },
-          method_family: op.method,
-          expected_observations: ["verification"],
-          completion_criteria: "verdict",
-          fingerprint: createHash("sha256").update(`verify|${op.finding_or_fact_id}|${op.method}`).digest("hex").slice(0, 32),
-          reopen_rule: { kind: "never" },
-          priority: 10,
-          request_review: false,
-          input_refs: [{ id: op.finding_or_fact_id, revision }],
+        const seq = this.createTargetedVerifyStep(
+          campaignId,
+          runId,
+          submissionId,
+          root.id,
+          {
+            targetId: op.finding_or_fact_id,
+            method: op.method,
+            question: op.question,
+            expectedObservations: op.expected_observations,
+          },
+          ids,
           authority,
-        });
-        Object.assign(ids, result.canonical_ids);
-        return result.seq;
+        );
+        return { seq, material: true };
       }
       case "propose_coverage_item": {
         const id = newId("cov");
@@ -3394,12 +3705,119 @@ export class StorageService {
           )
           .run(id, campaignId, SCHEMA_VERSION, nowIso(), seq, seq, op.obligation, asJson(op.dimensions), op.mandatory ? 1 : 0);
         ids[id] = id;
-        return seq;
+        return { seq, material: false };
       }
       case "recommend_state":
         this.appendEvent(campaignId, "control.changed", { recommend_state: op.state, reason: op.reason }, { kind: "worker", id: runId });
-        return this.getCampaign(campaignId).event_head;
+        return { seq: this.getCampaign(campaignId).event_head, material: false };
     }
+  }
+
+  /**
+   * Create a priority-10 targeted verify step for a finding or hypothesis fact.
+   * When targeting a hypothesis that carries structured test criteria
+   * (target_surface / confirm_if / falsify_if), propagate those criteria into
+   * the step question and expected_observations so Execute tests the exact
+   * surface and returns an explicit verification_result verdict.
+   */
+  private createTargetedVerifyStep(
+    campaignId: string,
+    runId: string,
+    submissionId: string,
+    rootGoalId: string,
+    args: { targetId: string; method: string; question?: string; expectedObservations?: string[] },
+    ids: Record<string, string>,
+    authority: WriteAuthority,
+  ): number {
+    const targetFinding = this.store.db
+      .prepare("SELECT revision FROM findings WHERE id = ? AND campaign_id = ?")
+      .get(args.targetId, campaignId) as { revision: number } | undefined;
+    const targetFact = targetFinding
+      ? undefined
+      : (this.store.db
+          .prepare("SELECT revision, proposition, conditions_json FROM facts WHERE id = ? AND campaign_id = ?")
+          .get(args.targetId, campaignId) as
+          | { revision: number; proposition: string; conditions_json: string | null }
+          | undefined);
+    const revision = (targetFinding ?? targetFact)?.revision;
+    if (revision === undefined) {
+      throw invalidInput("verification_target_missing", `verification target ${args.targetId} not in campaign`);
+    }
+    const testSpec = targetFact ? extractHypothesisTestSpec(fromJson(targetFact.conditions_json ?? "{}", {})) : null;
+    let question = args.question;
+    let expectedObservations = args.expectedObservations;
+    let completionCriteria = "verdict";
+    if (targetFact && testSpec) {
+      if (!question) {
+        const parts = [`Verify hypothesis ${args.targetId}: "${targetFact.proposition}" via ${args.method}.`];
+        if (testSpec.target_surface) parts.push(`Target surface: ${testSpec.target_surface}.`);
+        if (testSpec.confirm_if) parts.push(`Confirm iff: ${testSpec.confirm_if}.`);
+        if (testSpec.falsify_if) parts.push(`Falsify iff: ${testSpec.falsify_if}.`);
+        parts.push(`Submit verification_result targeting ${args.targetId} with fresh in-run evidence.`);
+        question = parts.join(" ");
+      }
+      if (!expectedObservations) {
+        expectedObservations = [
+          ...(testSpec.target_surface ? [`surface: ${testSpec.target_surface}`] : []),
+          ...(testSpec.confirm_if ? [`confirm_if: ${testSpec.confirm_if}`] : []),
+          ...(testSpec.falsify_if ? [`falsify_if: ${testSpec.falsify_if}`] : []),
+          "verification",
+        ];
+      }
+      completionCriteria = `Submit verification_result (confirmed|refuted|inconclusive) for ${args.targetId} from direct observation`;
+    }
+    const result = this.proposeStepDirect({
+      campaign_id: campaignId,
+      producer_id: `ver-${runId}`,
+      submission_id: `${submissionId}:ver:${args.targetId}`,
+      run_id: runId,
+      question: question ?? `verify ${args.targetId} via ${args.method}`,
+      kind: "verify",
+      goal_refs: [rootGoalId],
+      preconditions: { op: "all", of: [] },
+      method_family: args.method,
+      expected_observations: expectedObservations ?? ["verification"],
+      completion_criteria: completionCriteria,
+      fingerprint: createHash("sha256").update(`verify|${args.targetId}|${args.method}`).digest("hex").slice(0, 32),
+      reopen_rule: { kind: "never" },
+      priority: 10,
+      request_review: false,
+      input_refs: [{ id: args.targetId, revision }],
+      authority,
+    });
+    Object.assign(ids, result.canonical_ids);
+    return result.seq;
+  }
+
+  private availableFactKeys(campaignId: string): string[] {
+    const rows = this.store.db
+      .prepare(
+        `SELECT DISTINCT fact_key FROM facts
+         WHERE campaign_id = ? AND validity = 'current' AND epistemic_status = 'accepted' AND fact_key IS NOT NULL AND fact_key != ''
+         ORDER BY fact_key ASC`,
+      )
+      .all(campaignId) as { fact_key: string }[];
+    return rows.map((r) => r.fact_key);
+  }
+
+  private missingPreconditionRefs(campaignId: string, expr: PredicateExpr): { keys: string[]; ids: string[] } {
+    const refs = collectFactRefs(expr);
+    const keys = refs.keys.filter((key) => this.preconditionValue(campaignId, { op: "atom", key }) !== "true");
+    const ids = refs.ids.filter((fact_id) => this.preconditionValue(campaignId, { op: "atom", fact_id }) !== "true");
+    return { keys, ids };
+  }
+
+  private missingSupportRefs(campaignId: string, ids: string[]): string[] {
+    if (ids.length === 0) return [];
+    const missing: string[] = [];
+    for (const id of ids) {
+      try {
+        if (!this.refsExist(campaignId, [id])) missing.push(id);
+      } catch {
+        missing.push(id);
+      }
+    }
+    return missing;
   }
 
   private preconditionValue(campaignId: string, expr: PredicateExpr): ReturnType<FactLookup> {
@@ -3594,6 +4012,23 @@ export class StorageService {
 
 function normalizeProp(s: string): string {
   return s.trim().toLowerCase();
+}
+
+function buildMemoryPreview(content: string, snippetText: string | null | undefined, queryTokens: string[]): string {
+  if (content.length <= 600) return content;
+  if (typeof snippetText === "string" && snippetText.length > 0) {
+    return snippetText.slice(0, 600);
+  }
+  const lower = content.toLowerCase();
+  for (const tok of queryTokens) {
+    const idx = lower.indexOf(tok.toLowerCase());
+    if (idx >= 0) {
+      const start = Math.max(0, idx - 120);
+      const slice = content.slice(start, start + 600);
+      return start > 0 ? `...${slice.slice(3)}` : slice;
+    }
+  }
+  return content.slice(0, 600);
 }
 
 function outcomeToStepStatus(reason: TaskOutcome["reason"]): StepStatus {

@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import type { ContextPack } from "../contracts/worker-runtime.ts";
 import { SKILL_BY_METHOD_FAMILY } from "../domain/challenge-kind.ts";
 import { hashJson } from "../domain/fingerprint.ts";
+import { collectFactRefs } from "../domain/predicates.ts";
+import { extractHypothesisTestSpec } from "../domain/proposals.ts";
 import type { ContextManifest, RunLease } from "../domain/types.ts";
 import type { StorageService } from "../storage/service.ts";
 import {
@@ -28,7 +30,7 @@ export function loadPrompt(mode: "decide" | "execute" | "finalize"): string {
   ];
   for (const p of candidates) {
     try {
-      return readFileSync(p, "utf8").trim();
+      return readFileSync(p, "utf8").replace(/\r\n/g, "\n").trim();
     } catch {
       // try next
     }
@@ -44,7 +46,7 @@ export function loadPrompt(mode: "decide" | "execute" | "finalize"): string {
 export function loadSkill(file: string): string | null {
   for (const base of [join(here, "../../../prompts/skills"), join(process.cwd(), "prompts/skills")]) {
     try {
-      const text = readFileSync(join(base, file), "utf8").trim();
+      const text = readFileSync(join(base, file), "utf8").replace(/\r\n/g, "\n").trim();
       if (text) return text;
     } catch {
       // try next
@@ -57,7 +59,7 @@ export function loadSkill(file: string): string | null {
 function loadPromptFile(rel: string): string | null {
   for (const base of [join(here, "../../../prompts"), join(process.cwd(), "prompts")]) {
     try {
-      const text = readFileSync(join(base, rel), "utf8").trim();
+      const text = readFileSync(join(base, rel), "utf8").replace(/\r\n/g, "\n").trim();
       if (text) return text;
     } catch {
       // try next
@@ -224,20 +226,28 @@ export function buildContextPack(storage: StorageService, lease: RunLease, extra
     const currentStepRow = lease.step_id
       ? (storage.store.db.prepare("SELECT * FROM steps WHERE id = ?").get(lease.step_id) as Record<string, unknown> | undefined)
       : undefined;
+    const verificationTarget =
+      currentStepRow && String(currentStepRow.kind ?? "") === "verify"
+        ? resolveVerificationTarget(storage, lease.campaign_id, String(currentStepRow.input_refs_json ?? "[]"))
+        : null;
+    const epistemicAudit = lease.mode === "decide" ? buildEpistemicAudit(storage, lease.campaign_id) : null;
     return {
       view,
       observations,
       totalObservations,
       hints: storage.listHints(lease.campaign_id),
       checkpoint: storage.latestCheckpoint(lease.campaign_id, { runId: lease.run_id, stepId: lease.step_id }),
+      plannerNotes: lease.mode === "decide" ? storage.latestPlannerNotes(lease.campaign_id) : null,
       budgetRow: storage.store.db
         .prepare("SELECT free_calls, free_tokens FROM budget_accounts WHERE campaign_id = ?")
         .get(lease.campaign_id) as { free_calls: number; free_tokens: number } | undefined,
       coverage,
       currentStepRow,
+      verificationTarget,
+      epistemicAudit,
     };
   });
-  const { view, observations, totalObservations, hints, checkpoint, budgetRow, coverage } = snap;
+  const { view, observations, totalObservations, hints, checkpoint, plannerNotes, budgetRow, coverage, verificationTarget, epistemicAudit } = snap;
 
   const omitted = [...view.omitted];
   const obsOmitted = totalObservations - observations.items.length;
@@ -281,9 +291,15 @@ export function buildContextPack(storage: StorageService, lease: RunLease, extra
     omitted,
     ...extra,
   };
+  if (lease.mode === "decide" && plannerNotes !== null) {
+    payload.planner_notes = plannerNotes;
+  }
+  if (lease.mode === "decide" && epistemicAudit !== null) {
+    payload.epistemic_audit = epistemicAudit;
+  }
   if (lease.step_id) {
     const step = snap.currentStepRow;
-    payload.current_step = step ? projectCurrentStep(step) : null;
+    payload.current_step = step ? projectCurrentStep(step, verificationTarget) : null;
     if (lease.mode === "execute") {
       payload.skill_pack = buildSkillPack(camp, step);
     }
@@ -312,10 +328,13 @@ export function buildContextPack(storage: StorageService, lease: RunLease, extra
   storage.saveManifest(lease.run_id, manifest);
   const baseNames =
     lease.mode === "decide"
-      ? ["graph_query", "artifact_read", "propose_plan", "checkpoint", "finish_decision"]
+      ? ["graph_query", "search_memory", "traffic_search", "traffic_get", "artifact_read", "propose_plan", "checkpoint", "finish_decision"]
       : isKaliProfile(camp.spec.execution_profile)
         ? [
             "graph_query",
+            "search_memory",
+            "traffic_search",
+            "traffic_get",
             "artifact_read",
             "submit_observation",
             "submit_fact",
@@ -326,9 +345,11 @@ export function buildContextPack(storage: StorageService, lease: RunLease, extra
             "kali_run",
             "kali_write",
             "playwright",
+            "traffic_replay",
           ]
         : [
             "graph_query",
+            "search_memory",
             "artifact_read",
             "submit_observation",
             "submit_fact",
@@ -350,7 +371,10 @@ export function buildContextPack(storage: StorageService, lease: RunLease, extra
 }
 
 /** Current step projected for the model: parsed columns, no control fields. */
-function projectCurrentStep(row: Record<string, unknown>): Record<string, unknown> {
+function projectCurrentStep(
+  row: Record<string, unknown>,
+  verificationTarget: Record<string, unknown> | null = null,
+): Record<string, unknown> {
   const parse = (key: string): unknown => {
     try {
       return JSON.parse(String(row[key] ?? "null"));
@@ -374,6 +398,161 @@ function projectCurrentStep(row: Record<string, unknown>): Record<string, unknow
     next_action: row.next_action ?? null,
     last_failure: row.last_failure ?? null,
     blocked_reason: row.blocked_reason ?? null,
+    ...(verificationTarget ? { verification_target: verificationTarget } : {}),
+  };
+}
+
+function parseInputRefIds(json: string): string[] {
+  try {
+    const raw = JSON.parse(json) as unknown;
+    if (!Array.isArray(raw)) return [];
+    const out: string[] = [];
+    for (const item of raw) {
+      if (typeof item === "string" && item.trim()) out.push(item.trim());
+      else if (item && typeof item === "object" && typeof (item as { id?: unknown }).id === "string") {
+        const id = (item as { id: string }).id.trim();
+        if (id) out.push(id);
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function resolveVerificationTarget(
+  storage: StorageService,
+  campaignId: string,
+  inputRefsJson: string,
+): Record<string, unknown> | null {
+  const ids = parseInputRefIds(inputRefsJson);
+  for (const id of ids) {
+    const fact = storage.store.db
+      .prepare("SELECT id, proposition, epistemic_status, validity, conditions_json FROM facts WHERE id = ? AND campaign_id = ?")
+      .get(id, campaignId) as
+      | { id: string; proposition: string; epistemic_status: string; validity: string; conditions_json: string | null }
+      | undefined;
+    if (fact) {
+      let cond: unknown = {};
+      try {
+        cond = fact.conditions_json ? JSON.parse(fact.conditions_json) : {};
+      } catch {
+        cond = {};
+      }
+      const spec = extractHypothesisTestSpec(cond);
+      return {
+        id: fact.id,
+        kind: "fact",
+        claim: fact.proposition,
+        state: fact.validity !== "current" ? "stale" : fact.epistemic_status === "accepted" ? "known" : fact.epistemic_status === "disputed" ? "disputed" : "hypothesis",
+        ...(spec ? { test_criteria: spec } : {}),
+      };
+    }
+    const finding = storage.store.db
+      .prepare("SELECT id, claim, status FROM findings WHERE id = ? AND campaign_id = ?")
+      .get(id, campaignId) as { id: string; claim: string; status: string } | undefined;
+    if (finding) {
+      return {
+        id: finding.id,
+        kind: "finding",
+        claim: finding.claim,
+        state: finding.status,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Decide-only epistemic audit: surfaces open unverified hypotheses (and whether
+ * a verify step already targets them) plus blocked steps with missing
+ * precondition keys, so Decide cannot silently drift past untested claims or
+ * dead-blocked steps. Omitted when there is nothing open to audit.
+ */
+function buildEpistemicAudit(storage: StorageService, campaignId: string): Record<string, unknown> | null {
+  const db = storage.store.db;
+  const openHypRows = db
+    .prepare(
+      `SELECT id, proposition, conditions_json FROM facts
+       WHERE campaign_id = ? AND validity = 'current' AND epistemic_status = 'proposed' AND source_grade = 'derived'
+       ORDER BY updated_seq DESC LIMIT 20`,
+    )
+    .all(campaignId) as { id: string; proposition: string; conditions_json: string | null }[];
+  const blockedStepRows = db
+    .prepare(
+      `SELECT id, question, blocked_reason, preconditions_json FROM steps
+       WHERE campaign_id = ? AND status = 'blocked'
+       ORDER BY priority ASC, updated_seq DESC LIMIT 20`,
+    )
+    .all(campaignId) as { id: string; question: string; blocked_reason: string | null; preconditions_json: string }[];
+  if (openHypRows.length === 0 && blockedStepRows.length === 0) return null;
+
+  const activeVerifyRows = db
+    .prepare(
+      `SELECT input_refs_json FROM steps
+       WHERE campaign_id = ? AND kind = 'verify' AND status IN ('proposed','ready','leased','running','awaiting')`,
+    )
+    .all(campaignId) as { input_refs_json: string }[];
+  const activeVerifyTargets = new Set<string>();
+  for (const r of activeVerifyRows) {
+    for (const id of parseInputRefIds(r.input_refs_json)) activeVerifyTargets.add(id);
+  }
+
+  const acceptedKeyRows = db
+    .prepare(
+      `SELECT DISTINCT fact_key FROM facts
+       WHERE campaign_id = ? AND validity = 'current' AND epistemic_status = 'accepted' AND fact_key IS NOT NULL AND fact_key != ''
+       ORDER BY fact_key ASC`,
+    )
+    .all(campaignId) as { fact_key: string }[];
+  const availableKeys = acceptedKeyRows.map((r) => r.fact_key);
+  const availableKeySet = new Set(availableKeys);
+
+  const acceptedIdRows = db
+    .prepare(
+      `SELECT id FROM facts WHERE campaign_id = ? AND validity = 'current' AND epistemic_status = 'accepted'`,
+    )
+    .all(campaignId) as { id: string }[];
+  const availableIdSet = new Set(acceptedIdRows.map((r) => r.id));
+
+  const unverified_hypotheses = openHypRows.map((h) => {
+    let cond: unknown = {};
+    try {
+      cond = h.conditions_json ? JSON.parse(h.conditions_json) : {};
+    } catch {
+      cond = {};
+    }
+    const spec = extractHypothesisTestSpec(cond);
+    return {
+      fact_id: h.id,
+      claim: h.proposition.length > 260 ? `${h.proposition.slice(0, 260)}…` : h.proposition,
+      ...(spec ? { test_criteria: spec } : {}),
+      has_active_verify_step: activeVerifyTargets.has(h.id),
+    };
+  });
+
+  const blocked_steps = blockedStepRows.map((s) => {
+    let refs = { ids: [] as string[], keys: [] as string[] };
+    try {
+      refs = collectFactRefs(JSON.parse(s.preconditions_json));
+    } catch {
+      // malformed preconditions
+    }
+    const missing_precondition_keys = refs.keys.filter((k) => !availableKeySet.has(k));
+    const missing_precondition_fact_ids = refs.ids.filter((id) => !availableIdSet.has(id));
+    return {
+      step_id: s.id,
+      question: s.question.length > 200 ? `${s.question.slice(0, 200)}…` : s.question,
+      blocked_reason: s.blocked_reason ?? "blocked",
+      ...(missing_precondition_keys.length > 0 ? { missing_precondition_keys } : {}),
+      ...(missing_precondition_fact_ids.length > 0 ? { missing_precondition_fact_ids } : {}),
+    };
+  });
+
+  return {
+    ...(unverified_hypotheses.length > 0 ? { unverified_hypotheses } : {}),
+    ...(blocked_steps.length > 0 ? { blocked_steps } : {}),
+    available_fact_keys: availableKeys,
   };
 }
 

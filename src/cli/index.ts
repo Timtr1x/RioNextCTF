@@ -7,7 +7,15 @@ import { DomainError } from "../domain/errors.ts";
 import { runReactBaseline } from "../eval/baseline-react.ts";
 import { auditCampaign, formatLifecycleAudit, listAuditCampaigns, openAuditDatabase } from "../gateway/lifecycle-audit.ts";
 import { HELP, flagString, parseArgs, resolveCampaignId } from "./args.ts";
-import { loadCampaignSpec, seedChallengeStep } from "./run-spec.ts";
+import {
+  applyCliHostExecuteConcurrency,
+  hasExplicitHostExecuteLimit,
+  hasExplicitHostModelLimit,
+  loadCampaignSpec,
+  parseExecutionPolicyFlags,
+  seedChallengeStep,
+  type ExecutionPolicyOverrides,
+} from "./run-spec.ts";
 import { formatList, formatProgress, formatStatus, formatVerify } from "./format.ts";
 import { KALI_HELP, handleKaliCommand } from "./kali.ts";
 import { CONTEST_HELP, handleContestCommand } from "./contest.ts";
@@ -51,11 +59,82 @@ async function runCampaign(engine: Engine, id: string, flags: Record<string, str
   }
 }
 
-/** --workers N writes the requested per-campaign execute count into the spec
- *  before creation; it persists in execution_policy (U01/U04). */
-function applyWorkersToSpec(spec: unknown, workers: number): void {
-  const s = spec as { execution_policy?: { max_execute_workers?: number } };
-  s.execution_policy = { ...s.execution_policy, max_execute_workers: workers };
+/** --workers N and execution policy flags write into the spec before creation;
+ *  they persist in execution_policy (U01/U04/WP7). */
+function applyPolicyOverridesToSpec(
+  spec: unknown,
+  workers: number | null,
+  overrides: ExecutionPolicyOverrides,
+): void {
+  if (workers == null && Object.keys(overrides).length === 0) return;
+  const s = spec as {
+    execution_policy?: {
+      max_execute_workers?: number;
+      bootstrap_first?: boolean;
+      concurrent_decide?: boolean;
+    };
+  };
+  // Multi-worker CLI runs enable concurrent_decide by default unless opted out
+  // (--no-concurrent-decide or explicit spec value), so a slow Execute fragment
+  // cannot starve idle workers or freeze Decide re-planning for the whole turn cap.
+  const autoConcurrentDecide =
+    workers != null &&
+    workers >= 2 &&
+    overrides.concurrent_decide === undefined &&
+    s.execution_policy?.concurrent_decide === undefined
+      ? { concurrent_decide: true }
+      : {};
+  s.execution_policy = {
+    ...s.execution_policy,
+    ...autoConcurrentDecide,
+    ...(workers != null ? { max_execute_workers: workers } : {}),
+    ...(overrides.bootstrap_first !== undefined ? { bootstrap_first: overrides.bootstrap_first } : {}),
+    ...(overrides.concurrent_decide !== undefined ? { concurrent_decide: overrides.concurrent_decide } : {}),
+  };
+}
+
+function logHostConcurrencyNotice(
+  res: { adjusted: boolean; capped: boolean; effective: number },
+  requestedWorkers: number,
+  cfg: { max_concurrent_execute: number; max_inflight_model_calls: number },
+  json: boolean,
+): void {
+  if (json) return;
+  if (res.adjusted) {
+    process.stderr.write(
+      `[rionext] auto-matched host concurrency: max_concurrent_execute=${cfg.max_concurrent_execute} (requested ${requestedWorkers}, max_inflight_model_calls=${cfg.max_inflight_model_calls})\n`,
+    );
+  } else if (res.capped) {
+    process.stderr.write(
+      `[rionext] campaign requests ${requestedWorkers} workers, capped by explicit host limit max_concurrent_execute=${res.effective}\n`,
+    );
+  }
+}
+
+/** States where stopping is the intended outcome, not an exhausted cycle budget. */
+const SETTLED_CAMPAIGN_STATES = new Set([
+  "completed",
+  "cancelled",
+  "awaiting_verify",
+  "plateau",
+  "blocked",
+  "budget_paused",
+  "paused",
+  "closing",
+]);
+
+/**
+ * run/start drive the controller for at most --max-cycles cycles, and polling
+ * an in-flight Execute burns one cycle per ~2s wait. Hitting the cap while the
+ * campaign is still created/active/waiting means "still working", not "done".
+ * Intentional stops (verify, plateau, pause, budget) already print their own status.
+ */
+function logStoppedEarlyNotice(id: string, state: unknown, maxCycles: number, json: boolean): void {
+  if (json) return;
+  if (typeof state !== "string" || SETTLED_CAMPAIGN_STATES.has(state)) return;
+  process.stderr.write(
+    `[rionext] controller stopped after ${maxCycles} cycles; campaign ${id} is still ${state}. Resume: rionext start ${id} --max-cycles <N>\n`,
+  );
 }
 
 /**
@@ -110,6 +189,7 @@ async function main(): Promise<void> {
     printHelp(positional[0] ?? (cmd === "provider" || cmd === "providers" ? "provider" : cmd === "kali" ? "kali" : undefined));
     return;
   }
+  if (cmd === "help" && typeof flags.url === "string") cmd = "run";
   // --workers is honored by run/create/start/contest only; elsewhere it must
   // fail loudly instead of being silently ignored (U12).
   let workers: number | null = null;
@@ -125,7 +205,22 @@ async function main(): Promise<void> {
     process.exitCode = 2;
     return;
   }
-  if (cmd === "help" && typeof flags.url === "string") cmd = "run";
+  let policyOverrides: ExecutionPolicyOverrides = {};
+  try {
+    policyOverrides = parseExecutionPolicyFlags(flags);
+  } catch (err) {
+    if (err instanceof DomainError) console.error(`${err.code}: ${err.message}`);
+    else console.error(err instanceof Error ? err.message : String(err));
+    process.exitCode = 2;
+    return;
+  }
+  if (Object.keys(policyOverrides).length > 0 && !["run", "create"].includes(String(cmd))) {
+    console.error(
+      `--bootstrap/--no-bootstrap and --concurrent-decide/--no-concurrent-decide are not supported for ${String(cmd)}; use them with run/create`,
+    );
+    process.exitCode = 2;
+    return;
+  }
   if (cmd === "help") {
     printHelp(positional[0]);
     return;
@@ -277,20 +372,20 @@ async function main(): Promise<void> {
   }
   if (flags["lease-ms"]) cfg.lease_ttl_ms = Number(flags["lease-ms"]);
   if (flags["run-lease-ms"]) cfg.run_lease_ms = Number(flags["run-lease-ms"]);
-  const engine = new Engine(cfg, {
-    maxCycles: flags["max-cycles"] ? Number(flags["max-cycles"]) : 1000,
-  });
+  const maxCycles = flags["max-cycles"] ? Number(flags["max-cycles"]) : 1000;
+  const explicitHostLimit = hasExplicitHostExecuteLimit(dir, flags, process.env);
+  const explicitModelLimit = hasExplicitHostModelLimit(dir, flags, process.env);
+  let engine: Engine | null = null;
   const needsId = !["run", "create", "list", "backup", "baseline"].includes(cmd);
   try {
-    if (cmd === "list") {
-      const rows = engine.listCampaigns();
-      emit(rows, json, formatList(rows));
-      return;
-    }
     if (cmd === "run") {
       const loaded = await loadCampaignSpec(flags, positional, dir);
-      const spec = loaded.spec as { campaign_id?: string };
-      if (workers != null) applyWorkersToSpec(spec, workers);
+      applyPolicyOverridesToSpec(loaded.spec, workers, policyOverrides);
+      const spec = loaded.spec as {
+        campaign_id?: string;
+        execution_policy?: { max_execute_workers?: number };
+      };
+      engine = new Engine(cfg, { maxCycles });
       let created = false;
       try {
         engine.createCampaign(spec);
@@ -301,14 +396,25 @@ async function main(): Promise<void> {
       const id = typeof spec.campaign_id === "string" ? spec.campaign_id : "";
       if (!id) throw new Error("spec.campaign_id is required");
       if (created && loaded.seed) seedChallengeStep(engine.storage, id, loaded.seed);
+      if (!created && workers != null) updateExecutionPolicy(engine, id, workers);
+      const effectiveRequested = workers ?? engine.storage.getCampaign(id).spec.execution_policy?.max_execute_workers ?? 1;
+      const match = applyCliHostExecuteConcurrency(cfg, effectiveRequested, { explicitHostLimit, explicitModelLimit });
+      logHostConcurrencyNotice(match, effectiveRequested, cfg, json);
+      if (cfg.max_inflight_model_calls > engine.providerSemaphore.capacity) {
+        engine.close();
+        engine = null;
+        engine = new Engine(cfg, { maxCycles });
+      }
       await runCampaign(engine, id, flags, json);
       const st = engine.status(id);
+      logStoppedEarlyNotice(id, st.state, maxCycles, json);
       emit({ created, id, ...st }, json, formatStatus(st));
       return;
     }
     if (cmd === "create") {
       const loaded = await loadCampaignSpec(flags, positional, dir);
-      if (workers != null) applyWorkersToSpec(loaded.spec, workers);
+      applyPolicyOverridesToSpec(loaded.spec, workers, policyOverrides);
+      engine = new Engine(cfg, { maxCycles });
       const rec = engine.createCampaign(loaded.spec);
       if (loaded.seed) seedChallengeStep(engine.storage, rec.id, loaded.seed);
       emit({ created: rec.id, state: rec.state, started: false }, json, `created ${rec.id}  ${rec.state}`);
@@ -321,6 +427,12 @@ async function main(): Promise<void> {
       emit(await runReactBaseline(spec, dir), true);
       return;
     }
+    engine = new Engine(cfg, { maxCycles });
+    if (cmd === "list") {
+      const rows = engine.listCampaigns();
+      emit(rows, json, formatList(rows));
+      return;
+    }
     if (cmd === "backup") {
       const out = flags.out;
       if (typeof out !== "string") throw new Error("--out is required");
@@ -331,8 +443,19 @@ async function main(): Promise<void> {
     switch (cmd) {
       case "start": {
         if (workers != null) updateExecutionPolicy(engine, id, workers);
+        const existingCampaign = engine.storage.getCampaign(id);
+        const requestedWorkers = workers ?? existingCampaign.spec.execution_policy?.max_execute_workers ?? 1;
+        const prevModelCap = engine.providerSemaphore.capacity;
+        const match = applyCliHostExecuteConcurrency(cfg, requestedWorkers, { explicitHostLimit, explicitModelLimit });
+        logHostConcurrencyNotice(match, requestedWorkers, cfg, json);
+        if (cfg.max_inflight_model_calls > prevModelCap) {
+          engine.close();
+          engine = null;
+          engine = new Engine(cfg, { maxCycles });
+        }
         await runCampaign(engine, id, flags, json);
         const st = engine.status(id);
+        logStoppedEarlyNotice(id, st.state, maxCycles, json);
         emit(st, json, formatStatus(st));
         break;
       }
@@ -497,7 +620,7 @@ async function main(): Promise<void> {
       process.exitCode = 1;
     }
   } finally {
-    engine.close();
+    engine?.close();
   }
 }
 

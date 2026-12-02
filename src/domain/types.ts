@@ -208,6 +208,12 @@ export interface RootGoalSpec {
   success_predicate_ref: string;
 }
 
+export interface ExecutionPolicySpec {
+  max_execute_workers?: number;
+  bootstrap_first?: boolean;
+  concurrent_decide?: boolean;
+}
+
 export interface CampaignSpec {
   campaign_id: string;
   schema_version: number;
@@ -230,7 +236,7 @@ export interface CampaignSpec {
   challenge?: ChallengeInfo;
   /** Optional parallelism for this campaign's Execute fragments. Absent = 1
    *  (legacy behavior). First version supports at most 2. */
-  execution_policy?: { max_execute_workers?: number };
+  execution_policy?: ExecutionPolicySpec;
 }
 
 export interface CampaignRecord {
@@ -373,6 +379,15 @@ export const EVENT_TYPES = [
 
 export type EventType = (typeof EVENT_TYPES)[number];
 
+export interface HypothesisTestSpec {
+  /** Concrete endpoint, path, parameter, file, or timing window to test. */
+  target_surface?: string;
+  /** Observable outcome that confirms the hypothesis. */
+  confirm_if?: string;
+  /** Observable outcome that refutes the hypothesis. */
+  falsify_if?: string;
+}
+
 export type ProposalOp =
   | {
       op: "propose_step";
@@ -386,8 +401,25 @@ export type ProposalOp =
   | { op: "retire_step"; step_id: string; expected_revision?: number; reason: string }
   | { op: "propose_subgoal"; statement: string; parent_id: string; success_predicate_ref?: string }
   | { op: "retire_subgoal"; goal_id: string; expected_revision?: number; reason: string }
-  | { op: "propose_hypothesis"; proposition: string; support_refs: string[]; conditions: Record<string, unknown> }
-  | { op: "request_verification"; finding_or_fact_id: string; method: string }
+  | {
+      op: "propose_hypothesis";
+      proposition: string;
+      support_refs: string[];
+      conditions: Record<string, unknown>;
+      fact_key?: string;
+      target_surface?: string;
+      confirm_if?: string;
+      falsify_if?: string;
+      /** Optional: atomically schedule a targeted verify step using this method family. */
+      verify_method?: string;
+    }
+  | {
+      op: "request_verification";
+      finding_or_fact_id: string;
+      method: string;
+      question?: string;
+      expected_observations?: string[];
+    }
   | {
       op: "propose_coverage_item";
       obligation: string;

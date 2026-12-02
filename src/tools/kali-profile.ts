@@ -136,6 +136,41 @@ export const MISC_BINS = new Set([
 
 export const CRYPTO_BINS = new Set(["openssl", "john", "hashcat", "gp"]);
 
+/** Pentest/assessment extra binaries layered on top of BASE+WEB for "pentest" capability. */
+export const PENTEST_EXTRA_BINS = new Set([
+  "nc",
+  "ncat",
+  "socat",
+  "jq",
+  "base64",
+  "sed",
+  "awk",
+  "sort",
+  "uniq",
+  "tr",
+  "cut",
+  "xargs",
+  "strings",
+  "xxd",
+  "unzip",
+  "tar",
+  "git",
+  "john",
+  "hashcat",
+  "tshark",
+  "tcpdump",
+  "ssh",
+  "scp",
+  "smbclient",
+  "rpcclient",
+  "ldapsearch",
+  "subfinder",
+  "interactsh-client",
+  "feroxbuster",
+  "mitmdump",
+  "netexec",
+]);
+
 /** ctf-python libraries per capability group; mirrors the image tool-index. */
 export const CTF_PY_LIBS = {
   binary: ["pwntools", "angr", "capstone", "unicorn", "z3", "pyelftools"],
@@ -186,9 +221,10 @@ export function allowedBinsFor(kind: string): ReadonlySet<string> {
 /**
  * Tool capability groups a campaign may use. "ctf" covers attachments/binary/
  * misc/crypto work (including nc/socat TCP clients); "web" covers the HTTP
- * scanner set. They compose: a source-plus-live-app challenge gets both.
+ * scanner set; "pentest" adds assessment/pentest CLI utilities and protocol
+ * clients. They compose: an assessment campaign gets web+pentest.
  */
-export type ToolCapability = "web" | "ctf";
+export type ToolCapability = "web" | "ctf" | "pentest";
 
 export interface ResolvedToolCapabilities {
   capabilities: ToolCapability[];
@@ -198,14 +234,16 @@ export interface ResolvedToolCapabilities {
 /** Structural view of CampaignSpec so this module stays free of domain cycles. */
 export interface CapabilitySource {
   execution_profile: string;
+  mode?: string;
   challenge?: { kind: string; web_url?: string; input?: unknown };
-  scope: { entries: string[] };
+  scope: { entries: string[]; profile?: string };
 }
 
 /**
  * Deterministic capability resolution. kind/classification only recommends;
  * admission comes from what the task actually carries: a challenge record
- * (attachments), a configured http(s) entry point, or a validated web_url.
+ * (attachments), a configured http(s) entry point, a validated web_url, or
+ * assessment mode / kali-pentest scope profile.
  * Nothing here reads prompts, model output or description text.
  */
 export function resolveToolCapabilities(spec: CapabilitySource): ResolvedToolCapabilities {
@@ -227,12 +265,17 @@ export function resolveToolCapabilities(spec: CapabilitySource): ResolvedToolCap
     caps.add("web");
     reason.push("challenge.web_url");
   }
+  if (spec.mode === "assessment" || spec.scope.profile === "kali-pentest") {
+    caps.add("web");
+    caps.add("pentest");
+    reason.push(spec.mode === "assessment" ? "assessment mode" : "kali-pentest scope profile");
+  }
   if (caps.size === 0) {
     // Legacy kali campaign without a challenge record: keep the old web set.
     caps.add("web");
     reason.push("legacy kali default");
   }
-  const order: ToolCapability[] = ["ctf", "web"];
+  const order: ToolCapability[] = ["ctf", "web", "pentest"];
   return { capabilities: order.filter((c) => caps.has(c)), reason };
 }
 
@@ -241,6 +284,7 @@ export function allowedBinsForCapabilities(caps: readonly ToolCapability[]): Rea
   const parts: ReadonlySet<string>[] = [];
   if (caps.includes("ctf")) parts.push(CTF_CAPABILITY_BINS);
   if (caps.includes("web")) parts.push(KALI_BINARIES);
+  if (caps.includes("pentest")) parts.push(BASE_BINS, PENTEST_EXTRA_BINS);
   return union(...parts);
 }
 
@@ -271,13 +315,14 @@ export function binGroupsForCaps(
     if (!caps.includes("web")) groups.push(["网络", new Set(["curl", "wget"])]);
   }
   if (caps.includes("web")) groups.push([rec("Web", ["web"]), WEB_BINS]);
+  if (caps.includes("pentest")) groups.push(["渗透扩展", PENTEST_EXTRA_BINS]);
   return groups;
 }
 
 /** Any binary known to any profile; used only for payload routing, not admission. */
 export function isKnownKaliBin(bin: string): boolean {
   if (!/^[A-Za-z0-9_.+-]+$/.test(bin)) return false;
-  if (CTF_CAPABILITY_BINS.has(bin) || KALI_BINARIES.has(bin)) return true;
+  if (CTF_CAPABILITY_BINS.has(bin) || KALI_BINARIES.has(bin) || PENTEST_EXTRA_BINS.has(bin)) return true;
   return bin.startsWith("impacket-");
 }
 
@@ -290,6 +335,7 @@ export const KALI_BACKGROUND_BINS = new Set([
   "katana",
   "gobuster",
   "ffuf",
+  "feroxbuster",
   "nikto",
   "sqlmap",
   "whatweb",
@@ -328,8 +374,70 @@ export function workspaceRelPath(raw: string): string {
   return n;
 }
 
-function hasMeta(a: string): boolean {
-  return /[;|&`$<>\n]/.test(a) || a.includes("$(");
+export function hasMeta(a: string): boolean {
+  return /[;|`\n\r\0]/.test(a) || a.includes("$(") || a.includes("${");
+}
+
+const HTTP_COOKIE_HEADER_BINS = new Set([
+  "curl",
+  "wget",
+  "httpx",
+  "httpx-toolkit",
+  "httpx-pd",
+  "ffuf",
+  "feroxbuster",
+  "gobuster",
+  "sqlmap",
+  "nuclei",
+  "katana",
+  "dalfox",
+  "whatweb",
+  "nikto",
+]);
+
+const SAFE_COOKIE_PAIRS_RE =
+  /^[A-Za-z0-9_.!#$%&'*+^~-]+=[^\s;|`\\<>]*(?:;\s*[A-Za-z0-9_.!#$%&'*+^~-]+=[^\s;|`\\<>]*)*;?$/;
+
+const SAFE_HEADER_RE = /^[A-Za-z0-9-]+:\s*[\x20-\x7e]+$/;
+
+function isSafeCookieOrHeaderArg(bin: string, args: string[], idx: number): boolean {
+  if (!HTTP_COOKIE_HEADER_BINS.has(bin)) return false;
+  const a = args[idx]!;
+  if (/[|`\n\r\0]/.test(a) || a.includes("$(") || a.includes("${")) return false;
+  const prev = idx > 0 ? args[idx - 1] : undefined;
+  if (prev === "-b" || prev === "--cookie") {
+    return SAFE_COOKIE_PAIRS_RE.test(a.trim());
+  }
+  if (a.startsWith("--cookie=")) {
+    return SAFE_COOKIE_PAIRS_RE.test(a.slice("--cookie=".length).trim());
+  }
+  const headerVal =
+    prev === "-H" || prev === "--header"
+      ? a
+      : a.startsWith("--header=")
+        ? a.slice("--header=".length)
+        : null;
+  if (headerVal !== null) {
+    const cookieMatch = headerVal.match(/^Cookie:\s*(.+)$/i);
+    if (cookieMatch) return SAFE_COOKIE_PAIRS_RE.test(cookieMatch[1]!.trim());
+    return SAFE_HEADER_RE.test(headerVal.trim());
+  }
+  return false;
+}
+
+const CP_READONLY_SOURCE_ROOTS = [
+  "/opt/kb/",
+  "/opt/nuclei-templates/",
+  "/usr/share/wordlists/",
+  "/usr/share/seclists/",
+] as const;
+
+function isAllowedReadonlyCpSource(raw: string): boolean {
+  if (hasMeta(raw)) return false;
+  const n = raw.replace(/\\/g, "/");
+  if (!n || n.includes("\0") || n.split("/").includes("..")) return false;
+  if (!/^[A-Za-z0-9._/+@-]+$/.test(n)) return false;
+  return CP_READONLY_SOURCE_ROOTS.some((root) => n === root.slice(0, -1) || n.startsWith(root));
 }
 
 export const PLAYWRIGHT_OPS = new Set([
@@ -340,6 +448,13 @@ export const PLAYWRIGHT_OPS = new Set([
   "press",
   "screenshot",
   "content",
+  "html",
+  "network",
+  "dialogs",
+  "cookies",
+  "set_cookies",
+  "set_headers",
+  "evaluate",
   "wait",
   "back",
   "status",
@@ -386,8 +501,11 @@ export function assertKaliArgv(bin: string, args: string[], caps?: readonly Tool
     assertPathBinArgv(bin, args);
     return;
   }
-  for (const a of args) {
-    if (hasMeta(a)) argvDenied("kali args contain shell metacharacters");
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (hasMeta(a) && !isSafeCookieOrHeaderArg(bin, args, i)) {
+      argvDenied("kali args contain shell metacharacters");
+    }
   }
 }
 
@@ -415,10 +533,53 @@ function assertInterpreterArgv(args: string[]): void {
   }
 }
 
+function isAllowedPathBinFlag(bin: string, a: string): boolean {
+  switch (bin) {
+    case "cp":
+      return /^-[rRfLpva]+$/.test(a) || a === "--recursive" || a === "--force" || a === "--archive";
+    case "mv":
+      return /^-[fv]+$/.test(a) || a === "--force";
+    case "rm":
+      return /^-[rfv]+$/.test(a) || a === "--recursive" || a === "--force";
+    case "mkdir":
+      return /^-[pv]+$/.test(a) || a === "--parents";
+    case "chmod":
+      return /^-[Rv]+$/.test(a);
+    case "tee":
+      return /^-[a]+$/.test(a) || a === "--append";
+    default:
+      return false;
+  }
+}
+
+function isChmodModeArg(a: string): boolean {
+  return /^[+=ugoa]*[rwxXst]+$/.test(a) || /^[0-7]{3,4}$/.test(a);
+}
+
 function assertPathBinArgv(bin: string, args: string[]): void {
+  const pathArgs: string[] = [];
+  let chmodModeSeen = false;
   for (const a of args) {
-    if (a.startsWith("-") || (bin === "chmod" && /^[+=ugoa]*[rwxXst]+$/.test(a))) continue;
     if (hasMeta(a)) argvDenied("kali args contain shell metacharacters");
+    if (a.startsWith("-")) {
+      if (!isAllowedPathBinFlag(bin, a)) {
+        if ((bin === "cp" || bin === "mv") && (/^--t/.test(a) || /^-[^-]*t/.test(a))) {
+          argvDenied(`${bin} target-directory flag is not allowed`);
+        }
+        argvDenied(`${bin} flag is not allowed: ${a}`);
+      }
+      continue;
+    }
+    if (bin === "chmod" && !chmodModeSeen && isChmodModeArg(a)) {
+      chmodModeSeen = true;
+      continue;
+    }
+    pathArgs.push(a);
+  }
+  for (let i = 0; i < pathArgs.length; i++) {
+    const a = pathArgs[i]!;
+    const isCpSource = bin === "cp" && pathArgs.length >= 2 && i < pathArgs.length - 1;
+    if (isCpSource && isAllowedReadonlyCpSource(a)) continue;
     workspaceRelPath(a);
   }
 }

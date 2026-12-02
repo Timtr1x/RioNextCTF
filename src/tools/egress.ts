@@ -23,25 +23,60 @@ export function isLoopbackHost(host: string): boolean {
   return [m[1], m[2], m[3]].every((x) => Number(x) <= 255);
 }
 
+const ALLOWED_DEST_PROTOCOLS = new Set([
+  "http:",
+  "https:",
+  "tcp:",
+  "ws:",
+  "wss:",
+  "ldap:",
+  "ldaps:",
+  "smb:",
+  "ssh:",
+]);
+
+const DEFAULT_PROTOCOL_PORTS: Record<string, number> = {
+  http: 80,
+  ws: 80,
+  https: 443,
+  wss: 443,
+  ldap: 389,
+  ldaps: 636,
+  smb: 445,
+  ssh: 22,
+};
+
 export function parseDestination(raw: string): Destination {
   const text = raw.trim();
   if (!text) throw deny("empty_dest", "destination is empty");
-  if (/[\s;|&`$<>]/.test(text)) throw deny("dest_metachar", "destination contains shell metacharacters");
+  if (/[\s\0;|`]/.test(text) || text.includes("$(") || text.includes("${")) {
+    throw deny("dest_metachar", "destination contains shell metacharacters");
+  }
   let url: URL;
   try {
     url = text.includes("://") ? new URL(text) : new URL(`https://${text}`);
   } catch {
     throw deny("dest_parse", `cannot parse destination ${raw}`);
   }
-  if (url.protocol !== "http:" && url.protocol !== "https:" && url.protocol !== "tcp:") {
+  if (!ALLOWED_DEST_PROTOCOLS.has(url.protocol)) {
     throw deny("dest_protocol", `protocol ${url.protocol} is not allowed`);
   }
   const host = url.hostname.toLowerCase();
-  if (!host) throw deny("dest_host", "destination host is empty");
+  if (!host || !/^[a-z0-9._:\[\]-]+$/.test(host)) throw deny("dest_host", "destination host is empty or invalid");
   const proto = url.protocol.replace(":", "");
-  const port = url.port ? Number(url.port) : proto === "http" ? 80 : proto === "https" ? 443 : 0;
-  if (!port) throw deny("dest_port", "tcp destination requires an explicit port");
+  const port = url.port ? Number(url.port) : (DEFAULT_PROTOCOL_PORTS[proto] ?? 0);
+  if (!port || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw deny("dest_port", `${proto} destination requires an explicit valid port`);
+  }
   return { protocol: proto, host, port, raw: text };
+}
+
+export function isValidIpv4Cidr(cidr: string): boolean {
+  const [base, bitsRaw, extra] = cidr.split("/");
+  if (!base || bitsRaw === undefined || extra !== undefined || !/^\d{1,2}$/.test(bitsRaw)) return false;
+  const bits = Number(bitsRaw);
+  if (!Number.isInteger(bits) || bits < 0 || bits > 32) return false;
+  return ipv4ToInt(base) !== null;
 }
 
 export function parseAllowList(assets: string[]): AllowEntry[] {
@@ -49,7 +84,7 @@ export function parseAllowList(assets: string[]): AllowEntry[] {
   for (const a of assets) {
     const s = a.trim();
     if (!s) continue;
-    if (/^\d+\.\d+\.\d+\.\d+\/\d+$/.test(s)) {
+    if (/^\d+\.\d+\.\d+\.\d+\/\d+$/.test(s) && isValidIpv4Cidr(s)) {
       out.push({ cidr: s });
       continue;
     }

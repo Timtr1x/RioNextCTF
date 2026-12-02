@@ -49,6 +49,10 @@ export interface EngineOptions {
    *  (mounts the workspace parent; per-campaign container root /workspace/<id>). */
   kaliShared?: { name: string; mountHost: string };
   pollWaitMs?: number;
+  /** Sync-first fast window (ms) for async Kali scanners before auto-backgrounding (default 15_000). */
+  kaliFastWindowMs?: number;
+  /** Per-host egress rate cap per window for Kali commands (default 120). */
+  kaliRatePerHost?: number;
 }
 
 export class Engine {
@@ -161,6 +165,39 @@ export class Engine {
     if (existing) throw new DomainError("campaign_exists", "campaign already exists", "conflict");
     const rec = this.storage.createCampaign(spec);
     this.storage.saveWorld(spec.campaign_id, freshWorld(), { source: "system", producer: "engine", reason: "campaign_seed" });
+    if (spec.execution_policy?.bootstrap_first === true && !spec.challenge) {
+      const stepCount = Number(
+        (
+          this.storage.store.db
+            .prepare("SELECT COUNT(*) AS c FROM steps WHERE campaign_id = ?")
+            .get(spec.campaign_id) as { c: number }
+        ).c,
+      );
+      if (stepCount === 0) {
+        const root = this.storage.store.db
+          .prepare("SELECT id FROM goals WHERE campaign_id = ? AND is_root = 1")
+          .get(spec.campaign_id) as { id: string } | undefined;
+        if (root) {
+          const entryHint = spec.scope.entries.length > 0 ? ` (${spec.scope.entries.slice(0, 3).join(", ")})` : "";
+          this.storage.proposeStepDirect({
+            campaign_id: spec.campaign_id,
+            producer_id: "bootstrap",
+            submission_id: `bootstrap:${spec.campaign_id}`,
+            question: `Bootstrap reconnaissance: probe target entrypoints${entryHint}, fingerprint stack/auth surfaces, and record initial observations and facts`,
+            kind: "explore",
+            goal_refs: [root.id],
+            preconditions: { op: "all", of: [] },
+            method_family: "http-probe",
+            expected_observations: [],
+            completion_criteria: "Initial target entrypoints probed and observations/facts recorded",
+            fingerprint: `bootstrap:${spec.campaign_id}`,
+            reopen_rule: { kind: "never" },
+            request_review: false,
+            authority: { source: "system", producer: "bootstrap", reason: "bootstrap_first" },
+          });
+        }
+      }
+    }
     this.log(`created campaign ${rec.id} state=${rec.state}`);
     return { id: rec.id, state: rec.state };
   }
@@ -182,9 +219,16 @@ export class Engine {
       }
     }, this.config.heartbeat_ms);
     lockHeartbeat.unref();
+    // While this process drives the campaign it must not exit just because
+    // every pending sub-wait (semaphore waiter, stream watchdog, poll race)
+    // is unref'd: with zero ref'd handles Node drains the event loop and the
+    // process ends mid-Execute with an unsettled top-level await. Hold one
+    // ref'd keep-alive for the whole drive; cleared when start() settles.
+    const keepAlive = setInterval(() => {}, 30_000);
     try {
       await this.startLocked(campaignId);
     } finally {
+      clearInterval(keepAlive);
       clearInterval(lockHeartbeat);
       this.releaseControllerLease(campaignId);
     }
@@ -219,20 +263,38 @@ export class Engine {
   /** Ownership lost: stop refilling and abort every worker this engine drives. */
   private loseController(campaignId: string, reason: string): void {
     this.controllerLeases.delete(campaignId);
+    this.abortCampaignRuns(campaignId, "controller_lost");
+    this.log(`controller lost for ${campaignId}: ${reason}`);
+  }
+
+  private holdsLiveControllerLease(campaignId: string, expected?: ControllerLease): boolean {
+    const held = this.controllerLeases.get(campaignId);
+    if (!held) return false;
+    if (expected && (held.owner !== expected.owner || held.generation !== expected.generation)) return false;
+    try {
+      const live = this.storage.store.db
+        .prepare("SELECT 1 FROM controller_locks WHERE campaign_id = ? AND owner = ? AND generation = ? AND lease_until > ?")
+        .get(campaignId, held.owner, held.generation, Date.now());
+      return Boolean(live);
+    } catch {
+      return false;
+    }
+  }
+
+  private abortCampaignRuns(campaignId: string, reason: string): void {
     for (const [runId, worker] of this.activeWorkers) {
       try {
         if (this.storage.getRun(runId).campaign_id === campaignId) {
           // The scope aborts the worker and closes its gateway admissions;
           // worker.abort() stays as a belt-and-braces for scope-less callers.
           const scope = this.runScopes.get(runId);
-          if (scope) scope.abort("controller_lost");
+          if (scope) scope.abort(reason);
           else worker.abort();
         }
       } catch {
         // row gone or already stopped
       }
     }
-    this.log(`controller lost for ${campaignId}: ${reason}`);
   }
 
   private async startLocked(campaignId: string): Promise<void> {
@@ -290,6 +352,8 @@ export class Engine {
       network: allow.length ? "allowlist" : "none",
       resolve: this.options.kaliResolve,
       capabilities: resolveToolCapabilities(camp.spec).capabilities,
+      fastWindowMs: this.options.kaliFastWindowMs ?? 15_000,
+      ratePerHost: this.options.kaliRatePerHost ?? 120,
     };
     if (runId) opts.runId = runId;
     if (this.options.kaliShared) {
@@ -447,7 +511,7 @@ export class Engine {
         run_id: runId,
         attempt_id: runId,
         subject: `kali_op:${executionId}`,
-        body: { code: result.code, truncated: result.truncated, timedOut: result.timedOut, stderr: result.stderr.slice(0, 4000) },
+        body: { code: result.code, truncated: result.truncated, timedOut: result.timedOut, stdout_preview: result.stdout.slice(0, 8000), stderr: result.stderr.slice(0, 4000) },
         artifact_refs: [art.id],
         conditions: {},
         env_rev: this.storage.getCampaign(campaignId).spec.environment_revision,
@@ -470,8 +534,10 @@ export class Engine {
     let decideAttemptedFor = -1;
     let lastDecideResolved = false;
     this.drivingCampaigns.add(campaignId);
-    try {
     const active = new Map<string, Promise<unknown>>();
+    let activeDecide: Promise<void> | null = null;
+    let decideSettledSinceLastCheck = false;
+    try {
     const trackRun = (lease: RunLease): void => {
       const p = this.runWorker(lease)
         .catch((err: unknown) => {
@@ -482,7 +548,7 @@ export class Engine {
     };
 
     for (let i = 0; i < maxCycles; i++) {
-      const camp = this.storage.getCampaign(campaignId);
+      let camp = this.storage.getCampaign(campaignId);
       if (
         camp.state === "cancelled" ||
         camp.state === "completed" ||
@@ -504,6 +570,16 @@ export class Engine {
       }
       this.storage.consumeReviewedEvents(campaignId);
       this.storage.recomputeStepReadiness(campaignId);
+      camp = this.storage.getCampaign(campaignId);
+      if (
+        camp.state === "cancelled" ||
+        camp.state === "completed" ||
+        camp.state === "paused" ||
+        camp.state === "awaiting_verify" ||
+        camp.state === "blocked"
+      ) {
+        break;
+      }
       const worldEarly = this.storage.getWorld<LabWorld>(campaignId, freshWorld());
       if (this.storage.pendingGoalClaim(campaignId) && !rootGoalSatisfied(camp.spec, this.storage, campaignId, worldEarly)) {
         this.storage.persistPause(campaignId, { kind: "controller", id: "engine" }, "awaiting_verify");
@@ -517,59 +593,112 @@ export class Engine {
         break;
       }
       const counts = this.storage.counts(campaignId);
+      const concurrentDecide = Boolean(camp.spec.execution_policy?.concurrent_decide);
+      const bootstrapSkip = i === 0 && Boolean(camp.spec.execution_policy?.bootstrap_first && counts.ready > 0);
+      const noPendingWork = counts.ready + counts.blocked + counts.deferred + (concurrentDecide ? counts.running : 0) === 0;
       // New input requests a review even while ready steps exist: Execute works
-      // the current fragment, Decide re-plans at the next boundary.
-      const needDecide = camp.requested_seq > camp.reviewed_seq || counts.ready + counts.blocked + counts.deferred === 0 || i === 0;
+      // the current fragment, Decide re-plans at the next boundary (or in parallel
+      // when concurrent_decide is enabled).
+      const needDecide =
+        camp.requested_seq > camp.reviewed_seq ||
+        noPendingWork ||
+        (i === 0 && !bootstrapSkip);
       const decideLock = this.storage.store.db.prepare("SELECT decide_lock_owner FROM campaigns WHERE id = ?").get(campaignId) as {
         decide_lock_owner: string | null;
       };
-      const emptyFrontier = counts.ready + counts.blocked + counts.deferred === 0;
+      const emptyFrontier = noPendingWork;
       const canRetryEmptyReview =
         lastDecideResolved &&
         emptyFrontier &&
         camp.empty_reviews < camp.spec.stop_policy.max_empty_reviews_per_progress_epoch;
-      let ranDecide = false;
-      // First version: no Decide while any Execute fragment runs (no plan races).
-      if (
+      let ranDecide = decideSettledSinceLastCheck;
+      decideSettledSinceLastCheck = false;
+      if (!concurrentDecide) {
+        // First version: no Decide while any Execute fragment runs (no plan races).
+        if (
+          needDecide &&
+          active.size === 0 &&
+          !decideLock.decide_lock_owner &&
+          camp.state !== "budget_paused" &&
+          (camp.requested_seq > decideAttemptedFor || canRetryEmptyReview)
+        ) {
+          // Failure dedupe remembers the pre-run request watermark R: the same R
+          // never retries immediately, new input (requested > R) re-enables it.
+          // A commit advances reviewed_seq (to H); then the persisted seqs decide
+          // what happens next, so inputs that arrived mid-run are never swallowed.
+          const requestWatermark = camp.requested_seq;
+          let decided: Awaited<ReturnType<typeof this.runDecide>> = null;
+          try {
+            decided = await this.runDecide(campaignId);
+          } catch (err) {
+            // A worker-level failure must not tear down the loop; the decide lock
+            // release path (recoverStaleRuns) reclaims within ~run_lease_ms.
+            this.log(`runDecide failed: ${err instanceof Error ? err.message : String(err)}`);
+            try {
+              if (this.holdsLiveControllerLease(campaignId, ctrl)) {
+                this.storage.failDecision(campaignId, "unknown", `engine_error:${err instanceof Error ? err.message : String(err)}`);
+              }
+            } catch {
+              // storage closing or lease lost
+            }
+          }
+          ranDecide = Boolean(decided);
+          lastDecideResolved = decided?.reason === "resolved";
+          // The dedupe marker is always the pre-run request watermark R: a commit
+          // already advanced reviewed_seq (to H), and a later input D > R still
+          // re-enables review. Failure never retries the same R immediately.
+          decideAttemptedFor = requestWatermark;
+        }
+      } else if (
+        !activeDecide &&
         needDecide &&
-        active.size === 0 &&
         !decideLock.decide_lock_owner &&
         camp.state !== "budget_paused" &&
         (camp.requested_seq > decideAttemptedFor || canRetryEmptyReview)
       ) {
-        // Failure dedupe remembers the pre-run request watermark R: the same R
-        // never retries immediately, new input (requested > R) re-enables it.
-        // A commit advances reviewed_seq (to H); then the persisted seqs decide
-        // what happens next, so inputs that arrived mid-run are never swallowed.
         const requestWatermark = camp.requested_seq;
-        let decided: Awaited<ReturnType<typeof this.runDecide>> = null;
-        try {
-          decided = await this.runDecide(campaignId);
-        } catch (err) {
-          // A worker-level failure must not tear down the loop; the decide lock
-          // release path (recoverStaleRuns) reclaims within ~run_lease_ms.
-          this.log(`runDecide failed: ${err instanceof Error ? err.message : String(err)}`);
-          this.storage.failDecision(campaignId, "unknown", `engine_error:${err instanceof Error ? err.message : String(err)}`);
-        }
-        ranDecide = Boolean(decided);
-        lastDecideResolved = decided?.reason === "resolved";
-        // The dedupe marker is always the pre-run request watermark R: a commit
-        // already advanced reviewed_seq (to H), and a later input D > R still
-        // re-enables review. Failure never retries the same R immediately.
+        const decideCtrl = ctrl;
         decideAttemptedFor = requestWatermark;
+        ranDecide = true;
+        activeDecide = this.runDecide(campaignId)
+          .then((decided) => {
+            lastDecideResolved = decided?.reason === "resolved";
+          })
+          .catch((err: unknown) => {
+            lastDecideResolved = false;
+            this.log(`runDecide failed: ${err instanceof Error ? err.message : String(err)}`);
+            try {
+              if (this.holdsLiveControllerLease(campaignId, decideCtrl)) {
+                this.storage.failDecision(campaignId, "unknown", `engine_error:${err instanceof Error ? err.message : String(err)}`);
+              }
+            } catch {
+              // storage closing or lease lost
+            }
+          })
+          .finally(() => {
+            activeDecide = null;
+            decideSettledSinceLastCheck = true;
+          });
       }
       const afterDecide = this.storage.getCampaign(campaignId);
       if (afterDecide.state === "cancelled") break;
 
-      // Refill free execute slots — but new semantic input pauses refills so the
-      // running fragments settle and the next boundary re-plans first.
+      // Refill free execute slots — in serial boundary mode, new semantic input
+      // pauses refills so running fragments settle and the next boundary re-plans
+      // first; in concurrent_decide mode, free slots keep refilling.
       const cap = Math.min(
         Math.max(1, Math.min(8, camp.spec.execution_policy?.max_execute_workers ?? 1)),
         this.config.max_concurrent_execute,
       );
       while (active.size < cap && this.budget.canAdmit(campaignId, 1, this.modelReserveTokens, 0)) {
         const fresh = this.storage.getCampaign(campaignId);
-        if (fresh.requested_seq > fresh.reviewed_seq && i > 0) break;
+        // Only pause Execute refills when Decide has NOT already attempted the
+        // current requested_seq. If Decide just failed for this watermark (e.g.
+        // transient 429 / incomplete_protocol), refusing to claim ready steps
+        // deadlocks the loop into a 0ms busy-spin until maxCycles is exhausted.
+        if (!concurrentDecide && fresh.requested_seq > fresh.reviewed_seq && fresh.requested_seq > decideAttemptedFor && i > 0) {
+          break;
+        }
         if (fresh.state !== "active" && fresh.state !== "created") break;
         const claimed = this.storage.claimNextStep(campaignId, ctrl, fresh.epoch, this.config.run_lease_ms);
         if (!claimed) break;
@@ -593,12 +722,43 @@ export class Engine {
       this.storage.consumeReviewedEvents(campaignId);
       this.storage.recomputeStepReadiness(campaignId);
 
-      if (active.size > 0) {
-        // Wait for the first fragment to settle (or the poll tick) — never a
-        // batch barrier on the slowest run.
+      if (active.size > 0 || activeDecide) {
+        const hadActiveExecute = active.size > 0;
+        // Wait for the first fragment (or concurrent Decide) to settle (or the
+        // poll tick) — never a batch barrier on the slowest run.
         const wait = this.options.pollWaitMs ?? 2_000;
-        await Promise.race([...active.values(), new Promise((r) => setTimeout(r, Math.max(50, wait)))]);
-        continue;
+        const waiters: Promise<unknown>[] = [...active.values()];
+        if (activeDecide) waiters.push(activeDecide);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            ...waiters,
+            new Promise<void>((r) => {
+              // Ref'd on purpose: this tick is the loop's own keep-alive
+              // while workers are in flight (their waits may all be unref'd).
+              timer = setTimeout(r, Math.max(50, wait));
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+        if (hadActiveExecute || active.size > 0 || activeDecide) {
+          continue;
+        }
+        // Only Decide was running and just finished: refresh graph state; if new
+        // ready work or unreviewed input exists, continue to schedule it, otherwise
+        // fall through to completion/close checks in this cycle.
+        if (decideSettledSinceLastCheck) {
+          ranDecide = true;
+          decideSettledSinceLastCheck = false;
+        }
+        this.storage.consumeReviewedEvents(campaignId);
+        this.storage.recomputeStepReadiness(campaignId);
+        const settledCamp = this.storage.getCampaign(campaignId);
+        if (settledCamp.state === "cancelled") break;
+        if (this.storage.counts(campaignId).ready > 0 || settledCamp.requested_seq > settledCamp.reviewed_seq) {
+          continue;
+        }
       }
 
       const snap = this.snapshot(campaignId);
@@ -658,18 +818,26 @@ export class Engine {
         this.writeReport(campaignId, "budget_paused");
         break;
       }
-      if (!ranDecide && polled.still_running === 0 && snap.ready_steps === 0) {
-        // A provider outage can park every step at once. Give the transiently
-        // parked ones one more chance before idling; attempt_count caps this,
-        // so a genuinely dead step cannot spin the loop.
-        if (this.storage.requeueTransientSteps(campaignId) > 0) {
-          this.storage.recomputeStepReadiness(campaignId);
-          continue;
+      if (!ranDecide && polled.still_running === 0) {
+        if (snap.ready_steps === 0) {
+          // A provider outage can park every step at once. Give the transiently
+          // parked ones one more chance before idling; attempt_count caps this,
+          // so a genuinely dead step cannot spin the loop.
+          if (this.storage.requeueTransientSteps(campaignId) > 0) {
+            this.storage.recomputeStepReadiness(campaignId);
+            continue;
+          }
         }
+        // Nothing ran (no Decide, no Execute claimed, no in-flight ops): never
+        // 0ms busy-spin through maxCycles when the loop cannot make progress.
         break;
       }
     }
     } finally {
+      if (active.size > 0 || activeDecide) {
+        this.abortCampaignRuns(campaignId, "run_loop_exit");
+        await Promise.allSettled([...active.values(), ...(activeDecide ? [activeDecide] : [])]);
+      }
       this.drivingCampaigns.delete(campaignId);
     }
     const final = this.storage.getCampaign(campaignId);
@@ -786,6 +954,9 @@ export class Engine {
             // Lease lost: stop this worker admitting new calls; the settle path
             // records the outcome. Never keep working after a failed renewal.
             runScope.abort("lease_lost");
+          } else {
+            // Keep the in-memory lease mirror fresh alongside task_runs.deadline_ms.
+            lease.deadline_ms = renewed.deadline_ms;
           }
         } catch {
           // DB closing or run row gone; the settle path surfaces real errors.
@@ -976,7 +1147,7 @@ export class Engine {
         ? `campaign_${camp.state}`
         : recoveringSlots > 0
           ? "unresolved_previous_execution"
-          : decideLive
+          : decideLive && !camp.spec.execution_policy?.concurrent_decide
             ? "boundary_review"
             : activeExecute >= effectiveWorkers
               ? requestedWorkers > runtimeLimit

@@ -12,6 +12,13 @@ const ALIASES: Record<string, string> = {
   "?": "help",
 };
 
+const BOOLEAN_FLAGS = new Set([
+  "bootstrap",
+  "no-bootstrap",
+  "concurrent-decide",
+  "no-concurrent-decide",
+]);
+
 export function parseArgs(argv: string[]): ParsedArgs {
   const flags: Record<string, string | boolean> = {};
   const positional: string[] = [];
@@ -32,12 +39,19 @@ export function parseArgs(argv: string[]): ParsedArgs {
     if (a === "--json") flags.json = true;
     else if (a === "--help" || a === "-h" || a === "--?") flags.help = true;
     else if (a.startsWith("--")) {
-      const key = a.slice(2);
-      const next = argv[i + 1];
-      if (!next || next.startsWith("-")) flags[key] = true;
-      else {
-        flags[key] = next;
-        i += 1;
+      const eq = a.indexOf("=");
+      if (eq !== -1) {
+        const key = a.slice(2, eq);
+        const val = a.slice(eq + 1);
+        flags[key] = val;
+      } else {
+        const key = a.slice(2);
+        const next = argv[i + 1];
+        if (BOOLEAN_FLAGS.has(key) || !next || next.startsWith("-")) flags[key] = true;
+        else {
+          flags[key] = next;
+          i += 1;
+        }
       }
     } else positional.push(a);
   }
@@ -74,9 +88,10 @@ Data dir: .rionext  (override --data-dir or RIONEXT_DATA)
 Only one campaign in the dir? omit [id].
 CLI reads dist/; after TypeScript changes run npx tsc -p tsconfig.json.
 
-Start a live Kali flag campaign (solver slot, no spec file):
+Start a live Kali flag or assessment campaign (solver slot, no spec file):
 
   rionext run --url http://authorized-target.example/
+  rionext run --url http://authorized-target.example/ --mode assessment [--goal "..."]
   rionext http://authorized-target.example/
 
 Or a local CTF challenge (file or directory):
@@ -153,6 +168,11 @@ Kali (see rionext ? kali):
 
 Flags on run/start:
 
+  --workers N                parallel Execute workers per campaign (1-8; CLI auto-matches host limit unless explicitly set)
+  --bootstrap / --no-bootstrap
+                             run/create: skip cycle-0 Decide when a ready bootstrap/seed step exists
+  --concurrent-decide / --no-concurrent-decide
+                             run/create: allow Decide to re-plan concurrently with running Execute workers
   --progress-ms 300000       0 turns the 5 min progress log off
   --max-cycles 1000          controller cycles, not model calls
   --max-execute-turns 72     one Execute fragment defaults to 72 model turns

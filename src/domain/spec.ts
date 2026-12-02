@@ -152,12 +152,28 @@ export function validateCampaignSpec(input: unknown): CampaignSpec {
   };
   if (raw.execution_policy !== undefined && raw.execution_policy !== null) {
     const ep = requireObject(raw, "execution_policy");
+    const policy: NonNullable<CampaignSpec["execution_policy"]> = {};
     const workers = ep.max_execute_workers;
     if (workers !== undefined && workers !== null) {
       if (typeof workers !== "number" || !Number.isInteger(workers) || workers < 1 || workers > 8) {
         throw invalidInput("invalid_execution_policy", "execution_policy.max_execute_workers must be an integer in 1..8");
       }
-      spec.execution_policy = { max_execute_workers: workers };
+      policy.max_execute_workers = workers;
+    }
+    if (ep.bootstrap_first !== undefined) {
+      if (typeof ep.bootstrap_first !== "boolean") {
+        throw invalidInput("invalid_execution_policy", "execution_policy.bootstrap_first must be a boolean");
+      }
+      policy.bootstrap_first = ep.bootstrap_first;
+    }
+    if (ep.concurrent_decide !== undefined) {
+      if (typeof ep.concurrent_decide !== "boolean") {
+        throw invalidInput("invalid_execution_policy", "execution_policy.concurrent_decide must be a boolean");
+      }
+      policy.concurrent_decide = ep.concurrent_decide;
+    }
+    if (Object.keys(policy).length > 0) {
+      spec.execution_policy = policy;
     }
   }
   const challenge = parseChallengeInfo(raw.challenge);

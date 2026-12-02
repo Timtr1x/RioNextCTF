@@ -26,6 +26,14 @@ export const KALI_FLAG_TOOLS = [
   "playwright",
 ] as const;
 
+export const KALI_PENTEST_TOOLS = [
+  ...KALI_FLAG_TOOLS,
+  "search_memory",
+  "traffic_search",
+  "traffic_get",
+  "traffic_replay",
+] as const;
+
 export function campaignIdForTarget(url: URL): string {
   const host = url.hostname.toLowerCase();
   const labels = host.split(".").filter(Boolean);
@@ -138,6 +146,9 @@ export function buildInputFlagSpec(args: {
     goal_version: "g-flag-1",
     tool_allowlist: [...KALI_FLAG_TOOLS],
     execution_profile: "kali",
+    execution_policy: {
+      bootstrap_first: true,
+    },
     model_policy: {
       provider: args.provider,
       model: args.model,
@@ -211,6 +222,9 @@ export function buildKaliFlagSpec(args: {
     goal_version: "g-flag-1",
     tool_allowlist: [...KALI_FLAG_TOOLS],
     execution_profile: "kali",
+    execution_policy: {
+      bootstrap_first: true,
+    },
     model_policy: {
       provider: args.provider,
       model: args.model,
@@ -233,6 +247,90 @@ export function buildKaliFlagSpec(args: {
     coverage_policy: {
       dimensions: ["asset", "method"],
       mandatory_ids: ["http-probe"],
+    },
+    artifact_policy: {
+      max_bytes: 2_000_000,
+      retention_days: 7,
+    },
+    stop_policy: {
+      max_empty_reviews_per_progress_epoch: 6,
+      decide_debounce_ms: 0,
+    },
+    environment_revision: "env-1",
+  };
+}
+
+export function buildKaliAssessmentSpec(args: {
+  url: string;
+  provider: string;
+  model: string;
+  campaign_id?: string;
+  goal?: string;
+  thinking_level?: CampaignSpec["model_policy"]["thinking_level"];
+}): CampaignSpec {
+  const url = parseTargetUrl(args.url);
+  const href = url.toString();
+  const campaign_id = args.campaign_id?.trim() || `${campaignIdForTarget(url).slice(0, 41)}-assess`;
+  if (!campaign_id) throw invalidInput("missing_campaign_id", "campaign_id is required");
+  if (!args.provider.startsWith("prv_")) {
+    throw invalidInput("unknown_model", `unknown provider ${args.provider}`);
+  }
+  if (!args.model.trim()) throw invalidInput("unknown_model", "model is required");
+  const thinking_level = args.thinking_level ?? "max";
+  const customGoal = args.goal?.trim();
+  const statement = customGoal
+    ? `Authorized security assessment against ${href}. Objective: ${customGoal}`
+    : `Authorized penetration assessment against ${href}. Systematically map attack surface, test authentication/session/access-control/injection vectors, verify candidate vulnerabilities with reproducible evidence, and record structured findings and coverage.`;
+  return {
+    campaign_id,
+    schema_version: SCHEMA_VERSION,
+    mode: "assessment",
+    root_goal: {
+      statement,
+      success_predicate_ref: "assessment_complete",
+    },
+    scope: {
+      assets: [url.hostname, href],
+      workspace: "kali",
+      identities: ["anon", "user_a", "admin"],
+      entries: [href],
+      exclusions: [],
+      profile: "kali-pentest",
+    },
+    policy_version: "p1-kali-pentest-1",
+    scope_version: "s-pentest-1",
+    goal_version: "g-assess-1",
+    tool_allowlist: [...KALI_PENTEST_TOOLS],
+    execution_profile: "kali",
+    execution_policy: {
+      max_execute_workers: 2,
+      bootstrap_first: true,
+      concurrent_decide: true,
+    },
+    model_policy: {
+      provider: args.provider,
+      model: args.model,
+      thinking_level,
+      allow_retry: false,
+      allow_model_fallback: false,
+    },
+    budget: {
+      currency: "USD",
+      price_version: "unknown",
+      max_cost_micro: null,
+      max_tokens: DEFAULT_MAX_TOKENS,
+      max_calls: DEFAULT_MAX_CALLS,
+      deadline_ms: null,
+    },
+    verification_policy: {
+      require_independent_verify: false,
+      require_confirmed_findings: false,
+      oracle_id: "none",
+    },
+    coverage_policy: {
+      dimensions: ["asset", "method"],
+      mandatory_ids: ["surface-recon", "auth-session", "injection-input", "access-control"],
+      require_complete: false,
     },
     artifact_policy: {
       max_bytes: 2_000_000,

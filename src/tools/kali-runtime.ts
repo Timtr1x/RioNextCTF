@@ -1,14 +1,24 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DomainError } from "../domain/errors.ts";
 import { hashJson } from "../domain/fingerprint.ts";
 import { ContainerInitCoordinator, processInitCoordinator } from "./container-init.ts";
 import type { DockerCli, DockerExecResult } from "./docker-cli.ts";
 import { ProcessDockerCli } from "./docker-cli.ts";
-import { checkEgress, checkRedirect, isLoopbackHost, parseAllowList, parseDestination, type AllowEntry, type ResolveFn } from "./egress.ts";
+import {
+  checkEgress,
+  checkRedirect,
+  ipv4ToInt,
+  isLoopbackHost,
+  isValidIpv4Cidr,
+  parseAllowList,
+  parseDestination,
+  type AllowEntry,
+  type ResolveFn,
+} from "./egress.ts";
 import {
   assertKaliArgv,
   DEFAULT_KALI_LIMITS,
@@ -28,6 +38,42 @@ import {
  * (/workspace/<campaignId>). Host-side paths (workspaceHost, opFiles, artifact
  * staging) stay per-campaign and are unchanged.
  */
+export interface PlaywrightCookieInput {
+  name: string;
+  value: string;
+  url?: string;
+  domain?: string;
+  path?: string;
+  httpOnly?: boolean;
+  secure?: boolean;
+  sameSite?: "Strict" | "Lax" | "None";
+}
+
+export interface PlaywrightCmd {
+  op: string;
+  url?: string;
+  ref?: string;
+  selector?: string;
+  text?: string;
+  key?: string;
+  identity?: string;
+  headers?: Record<string, string>;
+  cookies?: PlaywrightCookieInput[];
+  script?: string;
+  timeout_ms?: number;
+  redirects?: string[];
+}
+
+export interface TrafficReplayCmd {
+  traffic_id?: string;
+  method: string;
+  url: string;
+  headers?: Record<string, string>;
+  body?: string;
+  follow_redirects?: boolean;
+  timeout_ms?: number;
+}
+
 export interface KaliSharedSpec {
   name: string;
   mountHost: string;
@@ -57,6 +103,12 @@ export interface KaliStartOpts {
   shared?: KaliSharedSpec;
   /** Container resource overrides; defaults come from DEFAULT_KALI_LIMITS. */
   limits?: { memory?: string; cpus?: string };
+  /** Optional safe upstream proxy URL (or falls back to RIONEXT_UPSTREAM_PROXY). */
+  upstreamProxy?: string;
+  /** Optional per-host egress rate cap per window; defaults to DEFAULT_KALI_LIMITS.ratePerHost (20). */
+  ratePerHost?: number;
+  /** Optional sync-first fast window (ms) for async background scanners before auto-backgrounding. */
+  fastWindowMs?: number;
 }
 
 export interface ContainerSpec {
@@ -106,6 +158,29 @@ function forbiddenMount(host: string, forbidden: string[]): boolean {
   });
 }
 
+const ALLOWED_UPSTREAM_PROXY_PROTOCOLS = new Set(["http:", "https:", "socks5:", "socks5h:", "socks4:", "socks4a:"]);
+
+export function sanitizeUpstreamProxy(raw: string | undefined): string | null {
+  const s = (raw ?? "").trim();
+  if (!s) return null;
+  if (/[\s\0;|`'"\\$<>]/.test(s) || /key|secret|token|password/i.test(s)) return null;
+  let url: URL;
+  try {
+    url = new URL(s);
+  } catch {
+    return null;
+  }
+  if (!ALLOWED_UPSTREAM_PROXY_PROTOCOLS.has(url.protocol)) return null;
+  if (url.username || url.password) return null;
+  const host = url.hostname.toLowerCase();
+  if (!host || !/^[a-z0-9._:\[\]-]+$/.test(host)) return null;
+  if (url.port) {
+    const p = Number(url.port);
+    if (!Number.isInteger(p) || p < 1 || p > 65535) return null;
+  }
+  return s;
+}
+
 export function buildContainerSpec(opts: KaliStartOpts): ContainerSpec {
   const name = opts.shared?.name ?? containerName(opts.campaignId);
   const mountHost = opts.shared?.mountHost ?? opts.workspaceHost;
@@ -123,6 +198,17 @@ export function buildContainerSpec(opts: KaliStartOpts): ContainerSpec {
     PLAYWRIGHT_BROWSERS_PATH: "/opt/pw-browsers",
     DISABLE_UPDATE_CHECK: "true",
   };
+  const safeProxy = sanitizeUpstreamProxy(opts.upstreamProxy ?? process.env.RIONEXT_UPSTREAM_PROXY);
+  if (safeProxy) {
+    env.HTTP_PROXY = safeProxy;
+    env.HTTPS_PROXY = safeProxy;
+    env.ALL_PROXY = safeProxy;
+    env.http_proxy = safeProxy;
+    env.https_proxy = safeProxy;
+    env.all_proxy = safeProxy;
+    env.NO_PROXY = "127.0.0.1,localhost,::1";
+    env.no_proxy = "127.0.0.1,localhost,::1";
+  }
   const mounts = [{ host: mountHost, container: "/workspace", mode: "rw" as const }];
   const argv: string[] = [
     "run",
@@ -184,6 +270,7 @@ export function buildContainerSpec(opts: KaliStartOpts): ContainerSpec {
     cpus: opts.limits?.cpus ?? DEFAULT_KALI_LIMITS.cpus,
     pids: DEFAULT_KALI_LIMITS.pids,
     entrypoint: Boolean(entrypointHost),
+    ...(safeProxy ? { upstreamProxy: safeProxy } : {}),
   });
   argv.push("--label", `rionext.campaign=${opts.campaignId}`);
   argv.push("--label", "rionext.from=master");
@@ -202,9 +289,8 @@ export function collectAllowIps(assets: string[], resolve: ResolveFn): string[] 
   const allow = parseAllowList(assets);
   const ips = new Set<string>();
   for (const e of allow) {
-    if (e.cidr) {
-      const base = e.cidr.split("/")[0];
-      if (base) ips.add(base);
+    if (e.cidr && isValidIpv4Cidr(e.cidr)) {
+      ips.add(e.cidr);
     }
     if (e.host) {
       try {
@@ -315,11 +401,14 @@ export async function workspaceBytesAsync(root: string): Promise<number> {
 
 export function assertNoSecretEnv(env: Record<string, string>): void {
   const banned = /^(AWS_|OPENAI|ANTHROPIC|API_KEY|TOKEN|SECRET|PASSWORD|RIONEXT_PROVIDER)/i;
-  for (const k of Object.keys(env)) {
+  for (const [k, v] of Object.entries(env)) {
     if (banned.test(k) || /key|secret|token|password/i.test(k)) {
       if (k !== "HOME" && k !== "LANG" && k !== "RIONEXT_CAMPAIGN" && k !== "RIONEXT_ALLOW_IPS" && k !== "DISABLE_UPDATE_CHECK") {
         throw new DomainError("kali_env", `refusing to pass ${k} into the container`, "denied");
       }
+    }
+    if (/_PROXY$/i.test(k) && (/:\/\/[^/]*@/.test(v) || /key|secret|token|password/i.test(v))) {
+      throw new DomainError("kali_env", `refusing to pass credentials in ${k} into the container`, "denied");
     }
   }
 }
@@ -353,20 +442,77 @@ export function workspaceBytes(root: string): number {
   return n;
 }
 
+function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new DomainError("cancelled", "rate limit wait cancelled", "cancelled"));
+  }
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DomainError("cancelled", "rate limit wait cancelled", "cancelled"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export class HostRateLimit {
   private readonly hits = new Map<string, number[]>();
-  constructor(
-    private readonly max = DEFAULT_KALI_LIMITS.ratePerHost,
-    private readonly windowMs = DEFAULT_KALI_LIMITS.rateWindowMs,
-  ) {}
+  private readonly max: number;
+  private readonly windowMs: number;
 
-  admit(host: string, now = Date.now()): boolean {
+  constructor(
+    max = DEFAULT_KALI_LIMITS.ratePerHost,
+    windowMs = DEFAULT_KALI_LIMITS.rateWindowMs,
+  ) {
+    this.max = max;
+    this.windowMs = windowMs;
+  }
+
+  private effectiveLimit(limitOverride?: number): number {
+    if (limitOverride !== undefined && Number.isFinite(limitOverride) && limitOverride > 0) {
+      return Math.floor(limitOverride);
+    }
+    return this.max;
+  }
+
+  admit(host: string, limitOverride?: number, now = Date.now()): boolean {
+    const limit = this.effectiveLimit(limitOverride);
     const cut = now - this.windowMs;
     const prev = (this.hits.get(host) ?? []).filter((t) => t > cut);
-    if (prev.length >= this.max) return false;
+    if (prev.length >= limit) {
+      this.hits.set(host, prev);
+      return false;
+    }
     prev.push(now);
     this.hits.set(host, prev);
     return true;
+  }
+
+  async admitAsync(
+    host: string,
+    limitOverride?: number,
+    maxWaitMs = 1_500,
+    signal?: AbortSignal,
+    nowFn: () => number = Date.now,
+  ): Promise<boolean> {
+    const now = nowFn();
+    if (this.admit(host, limitOverride, now)) return true;
+    const limit = this.effectiveLimit(limitOverride);
+    const cut = now - this.windowMs;
+    const prev = (this.hits.get(host) ?? []).filter((t) => t > cut);
+    if (prev.length < limit) return this.admit(host, limitOverride, nowFn());
+    const oldestBlocking = prev[prev.length - limit];
+    if (oldestBlocking === undefined) return false;
+    const waitMs = oldestBlocking + this.windowMs - now + 1;
+    if (waitMs <= 0) return this.admit(host, limitOverride, nowFn());
+    if (waitMs > maxWaitMs) return false;
+    await abortableDelay(waitMs, signal);
+    return this.admit(host, limitOverride, nowFn());
   }
 }
 
@@ -424,6 +570,7 @@ export class KaliRuntime {
   ensure(opts: KaliStartOpts): ContainerSpec {
     this.requireMasterImage(opts.image ?? KALI_IMAGE);
     const spec = this.spec(opts);
+    mkdirSync(join(opts.workspaceHost, "shared"), { recursive: true });
     const key = spec.name;
     const fp = spec.fingerprint;
     const verified = this.coordinator.verifiedFingerprint(key);
@@ -499,9 +646,17 @@ export class KaliRuntime {
   }
 
   /** Async admission for worker paths: DNS resolves via dns.promises, disk scan via fs.promises. */
-  private async admitExecAsync(opts: KaliStartOpts, bin: string, args: string[], extra?: { url?: string; redirects?: string[] }): Promise<void> {
+  private async admitExecAsync(
+    opts: KaliStartOpts,
+    bin: string,
+    args: string[],
+    extra?: { url?: string; redirects?: string[]; signal?: AbortSignal },
+  ): Promise<void> {
     assertKaliArgv(bin, args, opts.capabilities);
     const allow = parseAllowList(opts.allowAssets);
+    if (allow.length > 0) {
+      assertNoFileSourcedTargetFlags(bin, args);
+    }
     const resolveAsync = opts.resolve
       ? (h: string) => Promise.resolve(opts.resolve!(h))
       : (h: string) => defaultResolveAsync(h);
@@ -514,28 +669,23 @@ export class KaliRuntime {
         // malformed dest is denied later by the sync checks
       }
     };
+    const targets = collectExecNetTargets(bin, args, extra?.url);
+    if (allow.length > 0) {
+      assertRequiredNetTargets(bin, args, targets, extra?.url);
+    }
+    for (const dest of targets) await presolve(dest);
     if (extra?.url) {
-      await presolve(extra.url);
       for (const loc of extra.redirects ?? []) await presolve(loc);
-    } else if (TCP_CLIENT_BINS.has(bin)) {
-      const dest = tcpDestFromArgs(bin, args);
-      if (dest) await presolve(dest);
-    } else if (looksLikeHostArg(args)) {
-      const dest = args.find((a) => a.includes(".") && !a.startsWith("-"));
-      if (dest) await presolve(dest);
     }
     const syncResolve = (host: string): string[] => {
       const hit = pre.get(host);
       if (hit) return hit;
       throw new DomainError("dns_failed", `dns_failed:${host}`, "denied");
     };
-    if (extra?.url) this.admitNet(extra.url, allow, syncResolve, extra.redirects ?? []);
-    else if (TCP_CLIENT_BINS.has(bin)) {
-      const dest = tcpDestFromArgs(bin, args);
-      if (dest) this.admitNet(dest, allow, syncResolve, []);
-    } else if (looksLikeHostArg(args)) {
-      const dest = args.find((a) => a.includes(".") && !a.startsWith("-"));
-      if (dest) this.admitNet(dest, allow, syncResolve, []);
+    const ratedHosts = new Set<string>();
+    for (const dest of targets) {
+      const redirects = extra?.url && dest === extra.url ? (extra.redirects ?? []) : [];
+      await this.admitNetAsync(dest, allow, syncResolve, redirects, opts.ratePerHost, extra?.signal, ratedHosts);
     }
     const used = await workspaceBytesAsync(opts.workspaceHost);
     if (used > DEFAULT_KALI_LIMITS.maxWorkspaceBytes) {
@@ -547,14 +697,18 @@ export class KaliRuntime {
   private admitExec(opts: KaliStartOpts, bin: string, args: string[], extra?: { url?: string; redirects?: string[] }): void {
     assertKaliArgv(bin, args, opts.capabilities);
     const allow = parseAllowList(opts.allowAssets);
+    if (allow.length > 0) {
+      assertNoFileSourcedTargetFlags(bin, args);
+    }
     const resolve = opts.resolve ?? ((h: string) => defaultResolve(h));
-    if (extra?.url) this.admitNet(extra.url, allow, resolve, extra.redirects ?? []);
-    else if (TCP_CLIENT_BINS.has(bin)) {
-      const dest = tcpDestFromArgs(bin, args);
-      if (dest) this.admitNet(dest, allow, resolve, []);
-    } else if (looksLikeHostArg(args)) {
-      const dest = args.find((a) => a.includes(".") && !a.startsWith("-"));
-      if (dest) this.admitNet(dest, allow, resolve, []);
+    const targets = collectExecNetTargets(bin, args, extra?.url);
+    if (allow.length > 0) {
+      assertRequiredNetTargets(bin, args, targets, extra?.url);
+    }
+    const ratedHosts = new Set<string>();
+    for (const dest of targets) {
+      const redirects = extra?.url && dest === extra.url ? (extra.redirects ?? []) : [];
+      this.admitNet(dest, allow, resolve, redirects, opts.ratePerHost, ratedHosts);
     }
     const used = workspaceBytes(opts.workspaceHost);
     if (used > DEFAULT_KALI_LIMITS.maxWorkspaceBytes) {
@@ -618,6 +772,7 @@ export class KaliRuntime {
   private async ensureAsync(opts: KaliStartOpts, signal?: AbortSignal): Promise<ContainerSpec> {
     this.requireMasterImage(opts.image ?? KALI_IMAGE);
     const spec = this.spec(opts);
+    mkdirSync(join(opts.workspaceHost, "shared"), { recursive: true });
     const key = spec.name;
     const fp = spec.fingerprint;
     const verified = this.coordinator.verifiedFingerprint(key);
@@ -814,6 +969,24 @@ export class KaliRuntime {
     }
     if (signal?.aborted) {
       await this.cancelExecution(opts, executionId).catch(() => "unknown" as const);
+    } else if ((opts.fastWindowMs ?? 0) > 0) {
+      const deadline = Date.now() + Math.max(0, opts.fastWindowMs!);
+      const pollSteps = [100, 150, 250];
+      let stepIdx = 0;
+      while (true) {
+        if (signal?.aborted) {
+          await this.cancelExecution(opts, executionId).catch(() => "unknown" as const);
+          break;
+        }
+        if (this.containerEndStatus(opts, executionId) != null) {
+          return { ...this.collectBackground(opts, executionId), pending: false as const };
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        const waitMs = Math.min(pollSteps[Math.min(stepIdx, pollSteps.length - 1)]!, remaining);
+        stepIdx += 1;
+        await delayAbortable(waitMs, signal);
+      }
     }
     const out = {
       stdout: JSON.stringify({ pending: true, execution_id: executionId, path: files.containerOut }),
@@ -830,7 +1003,7 @@ export class KaliRuntime {
 
   async playwrightAsync(
     opts: KaliStartOpts,
-    cmd: { op: string; url?: string; ref?: string; selector?: string; text?: string; key?: string; timeout_ms?: number; redirects?: string[] },
+    cmd: PlaywrightCmd,
     signal?: AbortSignal,
   ): Promise<DockerExecResult & { truncated: boolean; container: string }> {
     if (!PLAYWRIGHT_OPS.has(cmd.op)) {
@@ -839,11 +1012,15 @@ export class KaliRuntime {
     if (cmd.op === "goto" && cmd.url) {
       const allow = parseAllowList(opts.allowAssets);
       const resolve = opts.resolve ?? ((h: string) => defaultResolve(h));
-      this.admitNet(cmd.url, allow, resolve, cmd.redirects ?? []);
+      await this.admitNetAsync(cmd.url, allow, resolve, cmd.redirects ?? [], opts.ratePerHost, signal);
     }
     const spec = await this.ensureAsync(opts, signal);
+    const sharedDir = `${containerRootOf(opts)}/shared/sessions`;
+    const pwInput = opts.runId
+      ? { ...cmd, session_id: opts.runId, run_dir: runRootOf(opts), shared_dir: sharedDir, identity: cmd.identity }
+      : { ...cmd, shared_dir: sharedDir, identity: cmd.identity };
     const result = await this.docker.runAsync(["exec", "-i", spec.name, "node", "/opt/rionext/pw-ctl.mjs"], {
-      input: JSON.stringify(opts.runId ? { ...cmd, session_id: opts.runId, run_dir: runRootOf(opts) } : cmd),
+      input: JSON.stringify(pwInput),
       timeoutMs: Math.max(DEFAULT_KALI_LIMITS.maxRuntimeMs, cmd.timeout_ms ?? 0) + 5_000,
       maxBytes: DEFAULT_KALI_LIMITS.maxOutputBytes,
       signal,
@@ -861,13 +1038,118 @@ export class KaliRuntime {
     return out;
   }
 
+  async replayTrafficAsync(
+    opts: KaliStartOpts,
+    cmd: TrafficReplayCmd,
+    signal?: AbortSignal,
+  ): Promise<DockerExecResult & { truncated: boolean; container: string }> {
+    const validated = validateTrafficReplayInput(cmd);
+    const allow = parseAllowList(opts.allowAssets);
+    const resolve = opts.resolve ?? ((h: string) => defaultResolve(h));
+    const ratedHosts = new Set<string>();
+    const startMs = Date.now();
+
+    let currentUrl = validated.url;
+    let currentMethod = validated.method;
+    let currentHeaders = { ...validated.headers };
+    let currentBody = validated.body;
+    const maxHops = validated.followRedirects ? 5 : 0;
+
+    const initialDest = assertReplayDestinationAllowed(currentUrl);
+    const initialIsLoopback = isLoopbackHost(initialDest.host);
+    await this.admitNetAsync(currentUrl, allow, resolve, [], opts.ratePerHost, signal, ratedHosts);
+    const spec = await this.ensureAsync(opts, signal);
+
+    for (let hop = 0; hop <= maxHops; hop++) {
+      if (hop > 0) {
+        assertReplayDestinationAllowed(currentUrl, initialIsLoopback);
+        await this.admitNetAsync(currentUrl, allow, resolve, [], opts.ratePerHost, signal, ratedHosts);
+      }
+      const curlArgv = buildReplayCurlArgv(
+        spec.name,
+        currentMethod,
+        currentUrl,
+        currentHeaders,
+        currentBody !== undefined,
+        validated.maxTimeSec,
+      );
+      const result = await this.docker.runAsync(curlArgv, {
+        input: currentBody,
+        timeoutMs: validated.timeoutMs + 5_000,
+        maxBytes: DEFAULT_KALI_LIMITS.maxOutputBytes,
+        signal,
+      });
+      if (result.code !== 0 || result.timedOut || result.aborted || result.spawnFailed) {
+        const truncated =
+          result.stdout.length >= DEFAULT_KALI_LIMITS.maxOutputBytes ||
+          result.stderr.length >= DEFAULT_KALI_LIMITS.maxOutputBytes;
+        const failed = {
+          ...result,
+          truncated,
+          container: spec.name,
+          ...(signal?.aborted ? { aborted: true } : {}),
+        };
+        this.last.set(opts.runId ?? opts.campaignId, failed);
+        return failed;
+      }
+      const parsed = parseCurlHttpResponse(result.stdout);
+      const isRedirect =
+        validated.followRedirects &&
+        parsed.status !== null &&
+        REDIRECT_STATUSES.has(parsed.status) &&
+        typeof parsed.headers.location === "string" &&
+        parsed.headers.location.trim().length > 0;
+      if (isRedirect) {
+        if (hop >= maxHops) {
+          throw new DomainError("redirect_limit", "exceeded max redirect hops", "denied");
+        }
+        const nextUrl = resolveRedirectUrl(currentUrl, parsed.headers.location!);
+        if (new URL(nextUrl).origin !== new URL(currentUrl).origin) {
+          currentHeaders = stripSensitiveRedirectHeaders(currentHeaders);
+        }
+        if (POST_TO_GET_STATUSES.has(parsed.status!) && currentMethod === "POST") {
+          currentMethod = "GET";
+          currentBody = undefined;
+          currentHeaders = stripBodyHeaders(currentHeaders);
+        }
+        currentUrl = nextUrl;
+        continue;
+      }
+      const receipt = {
+        ok: true,
+        method: currentMethod,
+        url: currentUrl,
+        status: parsed.status,
+        req_headers: currentHeaders,
+        req_body: (currentBody ?? "").slice(0, 32 * 1024),
+        res_headers: parsed.headers,
+        res_body: parsed.body.slice(0, 64 * 1024),
+        duration_ms: Date.now() - startMs,
+        hops: hop,
+      };
+      const out = {
+        stdout: JSON.stringify(receipt),
+        stderr: result.stderr,
+        code: 0,
+        timedOut: false,
+        truncated: result.stdout.length >= DEFAULT_KALI_LIMITS.maxOutputBytes,
+        container: spec.name,
+        ...(signal?.aborted ? { aborted: true } : {}),
+      };
+      this.last.set(opts.runId ?? opts.campaignId, out);
+      return out;
+    }
+
+    throw new DomainError("redirect_limit", "exceeded max redirect hops", "denied");
+  }
+
   async writeWorkspaceAsync(
     opts: KaliStartOpts,
     path: string,
     content: string,
     signal?: AbortSignal,
   ): Promise<DockerExecResult & { truncated: boolean; container: string }> {
-    const rel = workspaceRelPath(path);
+    const target = resolveWorkspaceWriteTarget(opts, path);
     if (content.length > DEFAULT_KALI_LIMITS.maxOutputBytes) {
       throw new DomainError("disk_cap", "workspace write exceeds output cap", "denied");
     }
@@ -876,12 +1158,10 @@ export class KaliRuntime {
     if (used + content.length > DEFAULT_KALI_LIMITS.maxWorkspaceBytes) {
       throw new DomainError("disk_cap", "workspace disk occupancy exceeds limit", "denied");
     }
-    const baseDir = runDirHost(opts) ?? opts.workspaceHost;
-    const dest = join(baseDir, rel);
-    mkdirSync(dirname(dest), { recursive: true });
-    writeFileSync(dest, content, "utf8");
+    mkdirSync(dirname(target.hostDest), { recursive: true });
+    writeFileSync(target.hostDest, content, "utf8");
     const spec = await this.ensureAsync(opts, signal);
-    const body = JSON.stringify({ ok: true, path: `/workspace/${rel.replace(/\\/g, "/")}`, bytes: Buffer.byteLength(content, "utf8") });
+    const body = JSON.stringify({ ok: true, path: target.containerPath, bytes: Buffer.byteLength(content, "utf8") });
     const out = {
       stdout: body,
       stderr: "",
@@ -1565,7 +1845,7 @@ export class KaliRuntime {
     path: string,
     content: string,
   ): DockerExecResult & { truncated: boolean; container: string } {
-    const rel = workspaceRelPath(path);
+    const target = resolveWorkspaceWriteTarget(opts, path);
     if (content.length > DEFAULT_KALI_LIMITS.maxOutputBytes) {
       throw new DomainError("disk_cap", "workspace write exceeds output cap", "denied");
     }
@@ -1574,12 +1854,10 @@ export class KaliRuntime {
     if (used + content.length > DEFAULT_KALI_LIMITS.maxWorkspaceBytes) {
       throw new DomainError("disk_cap", "workspace disk occupancy exceeds limit", "denied");
     }
-    const baseDir = runDirHost(opts) ?? opts.workspaceHost;
-    const dest = join(baseDir, rel);
-    mkdirSync(dirname(dest), { recursive: true });
-    writeFileSync(dest, content, "utf8");
+    mkdirSync(dirname(target.hostDest), { recursive: true });
+    writeFileSync(target.hostDest, content, "utf8");
     const spec = this.ensure(opts);
-    const body = JSON.stringify({ ok: true, path: `/workspace/${rel.replace(/\\/g, "/")}`, bytes: Buffer.byteLength(content, "utf8") });
+    const body = JSON.stringify({ ok: true, path: target.containerPath, bytes: Buffer.byteLength(content, "utf8") });
     const out = {
       stdout: body,
       stderr: "",
@@ -1594,7 +1872,7 @@ export class KaliRuntime {
 
   playwright(
     opts: KaliStartOpts,
-    cmd: { op: string; url?: string; ref?: string; selector?: string; text?: string; key?: string; timeout_ms?: number; redirects?: string[] },
+    cmd: PlaywrightCmd,
   ): DockerExecResult & { truncated: boolean; container: string } {
     if (!PLAYWRIGHT_OPS.has(cmd.op)) {
       throw new DomainError("playwright_op", `unknown playwright op ${cmd.op}`, "invalid_input");
@@ -1602,11 +1880,15 @@ export class KaliRuntime {
     if (cmd.op === "goto" && cmd.url) {
       const allow = parseAllowList(opts.allowAssets);
       const resolve = opts.resolve ?? ((h: string) => defaultResolve(h));
-      this.admitNet(cmd.url, allow, resolve, cmd.redirects ?? []);
+      this.admitNet(cmd.url, allow, resolve, cmd.redirects ?? [], opts.ratePerHost);
     }
     const spec = this.ensure(opts);
+    const sharedDir = `${containerRootOf(opts)}/shared/sessions`;
+    const pwInput = opts.runId
+      ? { ...cmd, session_id: opts.runId, run_dir: runRootOf(opts), shared_dir: sharedDir, identity: cmd.identity }
+      : { ...cmd, shared_dir: sharedDir, identity: cmd.identity };
     const result = this.docker.run(["exec", "-i", spec.name, "node", "/opt/rionext/pw-ctl.mjs"], {
-      input: JSON.stringify(opts.runId ? { ...cmd, session_id: opts.runId, run_dir: runRootOf(opts) } : cmd),
+      input: JSON.stringify(pwInput),
       timeoutMs: Math.max(DEFAULT_KALI_LIMITS.maxRuntimeMs, cmd.timeout_ms ?? 0) + 5_000,
       maxBytes: DEFAULT_KALI_LIMITS.maxOutputBytes,
     });
@@ -1618,13 +1900,114 @@ export class KaliRuntime {
     return out;
   }
 
+  replayTraffic(
+    opts: KaliStartOpts,
+    cmd: TrafficReplayCmd,
+  ): DockerExecResult & { truncated: boolean; container: string } {
+    const validated = validateTrafficReplayInput(cmd);
+    const allow = parseAllowList(opts.allowAssets);
+    const resolve = opts.resolve ?? ((h: string) => defaultResolve(h));
+    const ratedHosts = new Set<string>();
+    const startMs = Date.now();
+
+    let currentUrl = validated.url;
+    let currentMethod = validated.method;
+    let currentHeaders = { ...validated.headers };
+    let currentBody = validated.body;
+    const maxHops = validated.followRedirects ? 5 : 0;
+
+    const initialDest = assertReplayDestinationAllowed(currentUrl);
+    const initialIsLoopback = isLoopbackHost(initialDest.host);
+    this.admitNet(currentUrl, allow, resolve, [], opts.ratePerHost, ratedHosts);
+    const spec = this.ensure(opts);
+
+    for (let hop = 0; hop <= maxHops; hop++) {
+      if (hop > 0) {
+        assertReplayDestinationAllowed(currentUrl, initialIsLoopback);
+        this.admitNet(currentUrl, allow, resolve, [], opts.ratePerHost, ratedHosts);
+      }
+      const curlArgv = buildReplayCurlArgv(
+        spec.name,
+        currentMethod,
+        currentUrl,
+        currentHeaders,
+        currentBody !== undefined,
+        validated.maxTimeSec,
+      );
+      const result = this.docker.run(curlArgv, {
+        input: currentBody,
+        timeoutMs: validated.timeoutMs + 5_000,
+        maxBytes: DEFAULT_KALI_LIMITS.maxOutputBytes,
+      });
+      if (result.code !== 0 || result.timedOut || result.aborted || result.spawnFailed) {
+        const truncated =
+          result.stdout.length >= DEFAULT_KALI_LIMITS.maxOutputBytes ||
+          result.stderr.length >= DEFAULT_KALI_LIMITS.maxOutputBytes;
+        const failed = { ...result, truncated, container: spec.name };
+        this.last.set(opts.runId ?? opts.campaignId, failed);
+        return failed;
+      }
+      const parsed = parseCurlHttpResponse(result.stdout);
+      const isRedirect =
+        validated.followRedirects &&
+        parsed.status !== null &&
+        REDIRECT_STATUSES.has(parsed.status) &&
+        typeof parsed.headers.location === "string" &&
+        parsed.headers.location.trim().length > 0;
+      if (isRedirect) {
+        if (hop >= maxHops) {
+          throw new DomainError("redirect_limit", "exceeded max redirect hops", "denied");
+        }
+        const nextUrl = resolveRedirectUrl(currentUrl, parsed.headers.location!);
+        if (new URL(nextUrl).origin !== new URL(currentUrl).origin) {
+          currentHeaders = stripSensitiveRedirectHeaders(currentHeaders);
+        }
+        if (POST_TO_GET_STATUSES.has(parsed.status!) && currentMethod === "POST") {
+          currentMethod = "GET";
+          currentBody = undefined;
+          currentHeaders = stripBodyHeaders(currentHeaders);
+        }
+        currentUrl = nextUrl;
+        continue;
+      }
+      const receipt = {
+        ok: true,
+        method: currentMethod,
+        url: currentUrl,
+        status: parsed.status,
+        req_headers: currentHeaders,
+        req_body: (currentBody ?? "").slice(0, 32 * 1024),
+        res_headers: parsed.headers,
+        res_body: parsed.body.slice(0, 64 * 1024),
+        duration_ms: Date.now() - startMs,
+        hops: hop,
+      };
+      const out = {
+        stdout: JSON.stringify(receipt),
+        stderr: result.stderr,
+        code: 0,
+        timedOut: false,
+        truncated: result.stdout.length >= DEFAULT_KALI_LIMITS.maxOutputBytes,
+        container: spec.name,
+      };
+      this.last.set(opts.runId ?? opts.campaignId, out);
+      return out;
+    }
+
+    throw new DomainError("redirect_limit", "exceeded max redirect hops", "denied");
+  }
+
   /** Fire-and-forget browser session cleanup for a finished run. Never throws. */
   closePlaywrightSession(opts: KaliStartOpts): void {
     if (!opts.runId) return;
     try {
       void this.docker
         .runAsync(["exec", "-i", opts.shared?.name ?? containerName(opts.campaignId), "node", "/opt/rionext/pw-ctl.mjs"], {
-          input: JSON.stringify({ op: "close", session_id: opts.runId }),
+          input: JSON.stringify({
+            op: "close",
+            session_id: opts.runId,
+            shared_dir: `${containerRootOf(opts)}/shared/sessions`,
+          }),
           timeoutMs: 8_000,
         })
         .catch(() => {
@@ -1672,54 +2055,2262 @@ export class KaliRuntime {
     return "unknown";
   }
 
-  private admitNet(raw: string, allow: AllowEntry[], resolve: ResolveFn, redirects: string[]): void {
+  private admitNet(
+    raw: string,
+    allow: AllowEntry[],
+    resolve: ResolveFn,
+    redirects: string[],
+    ratePerHost?: number,
+    ratedHosts?: Set<string>,
+  ): void {
     const dest = parseDestination(raw);
     const first = checkEgress(dest, allow, resolve);
     if (!first.ok) throw new DomainError("egress_denied", first.reason, "denied");
-    if (!this.rate.admit(dest.host)) throw new DomainError("rate_limited", `rate limit for ${dest.host}`, "denied");
+    if (!ratedHosts?.has(dest.host)) {
+      if (!this.rate.admit(dest.host, ratePerHost)) {
+        throw new DomainError("rate_limited", `rate limit for ${dest.host}`, "denied");
+      }
+      ratedHosts?.add(dest.host);
+    }
     for (const loc of redirects) {
       const hop = checkRedirect(loc, allow, resolve);
       if (!hop.ok) throw new DomainError("redirect_denied", hop.reason, "denied");
-      if (!this.rate.admit(hop.dest.host)) throw new DomainError("rate_limited", `rate limit for ${hop.dest.host}`, "denied");
+      if (!this.rate.admit(hop.dest.host, ratePerHost)) {
+        throw new DomainError("rate_limited", `rate limit for ${hop.dest.host}`, "denied");
+      }
+    }
+  }
+
+  private async admitNetAsync(
+    raw: string,
+    allow: AllowEntry[],
+    resolve: ResolveFn,
+    redirects: string[],
+    ratePerHost?: number,
+    signal?: AbortSignal,
+    ratedHosts?: Set<string>,
+  ): Promise<void> {
+    const dest = parseDestination(raw);
+    const first = checkEgress(dest, allow, resolve);
+    if (!first.ok) throw new DomainError("egress_denied", first.reason, "denied");
+    if (!ratedHosts?.has(dest.host)) {
+      const ok = await this.rate.admitAsync(dest.host, ratePerHost, 1_500, signal);
+      if (!ok) throw new DomainError("rate_limited", `rate limit for ${dest.host}`, "denied");
+      ratedHosts?.add(dest.host);
+    }
+    for (const loc of redirects) {
+      const hop = checkRedirect(loc, allow, resolve);
+      if (!hop.ok) throw new DomainError("redirect_denied", hop.reason, "denied");
+      const ok = await this.rate.admitAsync(hop.dest.host, ratePerHost, 1_500, signal);
+      if (!ok) throw new DomainError("rate_limited", `rate limit for ${hop.dest.host}`, "denied");
     }
   }
 }
 
-function looksLikeHostArg(args: string[]): boolean {
-  return args.some(
-    (a) =>
-      /^https?:\/\//.test(a) ||
-      /^\d{1,3}(\.\d{1,3}){3}/.test(a) ||
-      (/^[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.test(a) && !a.startsWith("-")),
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const POST_TO_GET_STATUSES = new Set([301, 302, 303]);
+const INTERNAL_DAEMON_PORTS = new Set([18765, 18766]);
+const RFC7230_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const HEADER_VALUE_CTL_RE = /[\x00-\x08\x0a-\x1f\x7f]/;
+
+function isShorthandIpv4Url(raw: string): boolean {
+  const trimmed = raw.trim();
+  let afterScheme: string | null = null;
+  const schemeMatch = trimmed.match(/^[a-zA-Z][a-zA-Z0-9+.-]*:[\\/]+(.+)$/);
+  if (schemeMatch) {
+    afterScheme = schemeMatch[1]!;
+  } else {
+    const relMatch = trimmed.match(/^[\\/]+(.+)$/);
+    if (relMatch) afterScheme = relMatch[1]!;
+  }
+  if (!afterScheme) return false;
+  const normalizedSep = afterScheme.replace(/\\/g, "/");
+  if (isShorthandIpv4Target(normalizedSep)) return true;
+  const splitIdx = normalizedSep.search(/[/?#]/);
+  const authority = splitIdx >= 0 ? normalizedSep.slice(0, splitIdx) : normalizedSep;
+  const atIdx = authority.lastIndexOf("@");
+  const hostPort = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+  const hp = hostPort.match(/^([^:]+?)(?::(\d{1,5}))?$/);
+  if (hp && hp[1]!.endsWith(".")) {
+    const stripped = `${hp[1]!.slice(0, -1)}${hp[2] ? `:${hp[2]}` : ""}`;
+    if (isShorthandIpv4Target(stripped)) return true;
+  }
+  return false;
+}
+
+function assertReplayDestinationAllowed(rawUrl: string, initialIsLoopback?: boolean) {
+  const dest = parseDestination(rawUrl);
+  if (isLoopbackHost(dest.host)) {
+    if (INTERNAL_DAEMON_PORTS.has(dest.port)) {
+      throw new DomainError(
+        "egress_denied",
+        `internal container daemon port ${dest.port} on loopback is denied`,
+        "denied",
+      );
+    }
+    if (initialIsLoopback === false) {
+      throw new DomainError(
+        "egress_denied",
+        `cross-origin redirect from non-loopback target to loopback host ${dest.host} is denied`,
+        "denied",
+      );
+    }
+  }
+  return dest;
+}
+
+function validateTrafficReplayInput(cmd: TrafficReplayCmd): {
+  method: string;
+  url: string;
+  headers: Record<string, string>;
+  body: string | undefined;
+  followRedirects: boolean;
+  timeoutMs: number;
+  maxTimeSec: number;
+} {
+  const method = String(cmd.method || "GET").trim().toUpperCase();
+  if (!/^[A-Z]{1,16}$/.test(method)) {
+    throw new DomainError("invalid_input", `invalid HTTP method: ${method}`, "invalid_input");
+  }
+  const url = String(cmd.url || "").trim();
+  if (!url) {
+    throw new DomainError("invalid_input", "traffic_replay requires a url", "invalid_input");
+  }
+  if (isShorthandIpv4Url(url)) {
+    throw new DomainError("egress_denied", `shorthand IPv4 target is not allowed: ${url}`, "denied");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new DomainError("invalid_input", `invalid traffic_replay url: ${url}`, "invalid_input");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new DomainError("egress_denied", `unsupported traffic_replay protocol: ${parsed.protocol}`, "denied");
+  }
+  const normalizedUrl = parsed.toString();
+  assertReplayDestinationAllowed(normalizedUrl);
+  const headers: Record<string, string> = {};
+  if (cmd.headers && typeof cmd.headers === "object") {
+    for (const [k, v] of Object.entries(cmd.headers)) {
+      const ks = String(k);
+      const vs = String(v);
+      if (!RFC7230_HEADER_NAME_RE.test(ks) || HEADER_VALUE_CTL_RE.test(vs)) {
+        throw new DomainError("invalid_input", `invalid header: ${ks}`, "invalid_input");
+      }
+      headers[ks] = vs;
+    }
+  }
+  const timeoutMs = Math.max(
+    1_000,
+    Math.min(DEFAULT_KALI_LIMITS.maxRuntimeMs, Number(cmd.timeout_ms ?? 15_000) || 15_000),
   );
+  const maxTimeSec = Math.max(1, Math.ceil(timeoutMs / 1000));
+  return {
+    method,
+    url: normalizedUrl,
+    headers,
+    body: cmd.body,
+    followRedirects: Boolean(cmd.follow_redirects),
+    timeoutMs,
+    maxTimeSec,
+  };
+}
+
+function buildReplayCurlArgv(
+  container: string,
+  method: string,
+  url: string,
+  headers: Record<string, string>,
+  hasBody: boolean,
+  maxTimeSec: number,
+): string[] {
+  const argv = [
+    "exec",
+    "-i",
+    container,
+    "curl",
+    "-sS",
+    "-i",
+    "-g",
+    "--path-as-is",
+    "--max-time",
+    String(maxTimeSec),
+    "-X",
+    method,
+  ];
+  for (const [k, v] of Object.entries(headers)) {
+    argv.push("-H", `${k}: ${v}`);
+  }
+  if (hasBody) {
+    argv.push("--data-binary", "@-");
+  }
+  argv.push("--", url);
+  return argv;
+}
+
+function resolveRedirectUrl(currentUrl: string, location: string): string {
+  const trimmed = location.trim();
+  if (/[\r\n\0]/.test(trimmed)) {
+    throw new DomainError("egress_denied", "redirect location contains CR/LF/NUL", "denied");
+  }
+  if (isShorthandIpv4Url(trimmed)) {
+    throw new DomainError("egress_denied", `shorthand IPv4 redirect target is not allowed: ${trimmed}`, "denied");
+  }
+  let resolved: URL;
+  try {
+    resolved = new URL(trimmed, currentUrl);
+  } catch {
+    throw new DomainError("egress_denied", `invalid redirect location: ${trimmed}`, "denied");
+  }
+  if (resolved.protocol !== "http:" && resolved.protocol !== "https:") {
+    throw new DomainError("egress_denied", `redirect protocol not allowed: ${resolved.protocol}`, "denied");
+  }
+  return resolved.toString();
+}
+
+function stripBodyHeaders(headers: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const low = k.toLowerCase();
+    if (low === "content-length" || low === "content-type") continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+function stripSensitiveRedirectHeaders(headers: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const low = k.toLowerCase();
+    if (low === "authorization" || low === "cookie") continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+function parseCurlHttpResponse(raw: string): { status: number | null; headers: Record<string, string>; body: string } {
+  let rest = raw;
+  let status: number | null = null;
+  let headers: Record<string, string> = {};
+
+  while (true) {
+    const crlfSep = rest.indexOf("\r\n\r\n");
+    const lfSep = rest.indexOf("\n\n");
+    let sepIdx = -1;
+    let sepLen = 0;
+    if (crlfSep >= 0 && (lfSep < 0 || crlfSep < lfSep)) {
+      sepIdx = crlfSep;
+      sepLen = 4;
+    } else if (lfSep >= 0) {
+      sepIdx = lfSep;
+      sepLen = 2;
+    }
+    if (sepIdx < 0) {
+      return { status, headers, body: rest };
+    }
+    const headerBlock = rest.slice(0, sepIdx);
+    const after = rest.slice(sepIdx + sepLen);
+    const lines = headerBlock.split(/\r?\n/);
+    const statusLine = lines[0] ?? "";
+    const m = statusLine.match(/^HTTP\/\d+(?:\.\d+)?\s+(\d{3})(?:\s+(.*))?$/i);
+    if (!m) {
+      return { status, headers, body: rest };
+    }
+    const code = Number(m[1]);
+    const reason = String(m[2] ?? "").toLowerCase();
+    const parsedHeaders: Record<string, string> = {};
+    for (let i = 1; i < lines.length; i++) {
+      const line = lines[i]!;
+      const colon = line.indexOf(":");
+      if (colon <= 0) continue;
+      const name = line.slice(0, colon).trim().toLowerCase();
+      const val = line.slice(colon + 1).trim();
+      if (!name) continue;
+      if (name in parsedHeaders) {
+        parsedHeaders[name] =
+          name === "set-cookie" ? `${parsedHeaders[name]}\n${val}` : `${parsedHeaders[name]}, ${val}`;
+      } else {
+        parsedHeaders[name] = val;
+      }
+    }
+    status = code;
+    headers = parsedHeaders;
+    rest = after;
+    const isInterim = (code >= 100 && code < 200) || (code === 200 && reason.includes("connection established"));
+    if (isInterim && /^HTTP\/\d+(?:\.\d+)?\s+\d{3}/i.test(rest)) {
+      continue;
+    }
+    return { status, headers, body: rest };
+  }
+}
+
+const ANY_SCHEME_URL_START_RE = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
+const ANY_SCHEME_URL_TEST_RE = /[A-Za-z][A-Za-z0-9+.-]*:\/\//;
+const ANY_SCHEME_URL_GLOBAL_RE = /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s'"]+/g;
+const KNOWN_URL_SCHEMES = [
+  "https", "http", "ftps", "sftp", "tftp", "ftp",
+  "gopher", "dict", "file", "scp",
+  "ldaps", "ldap", "smb", "ssh", "wss", "ws", "tcp",
+  "socks5h", "socks5", "socks4a", "socks4",
+  "imaps", "imap", "pop3s", "pop3", "smtps", "smtp", "telnet", "rtsp", "mqtt",
+];
+const EXACT_KNOWN_SCHEME_RE = new RegExp(`^(?:${KNOWN_URL_SCHEMES.join("|")})$`, "i");
+const ATTACHED_KNOWN_SCHEME_RE = new RegExp(`^[A-Za-z0-9]+?(${KNOWN_URL_SCHEMES.join("|")})$`, "i");
+const FLAG_EQ_PREFIX_RE = /^--?[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const STANDALONE_IPV4_RE = /^(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?$/;
+const IPV4_WITH_SUFFIX_RE = /^(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?([/?#].*)$/;
+const IPV6_LITERAL_TARGET_RE = /^\[[0-9a-fA-F:]+\](?::(\d{1,5}))?(?:[/?#].*)?$/;
+const BARE_DOMAIN_HOST_RE = /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$/;
+const BARE_HOST_BINS = new Set([
+  "curl",
+  "wget",
+  "httpx",
+  "httpx-toolkit",
+  "httpx-pd",
+  "whatweb",
+  "nikto",
+  "nmap",
+  "dig",
+  "whois",
+  "kerbrute",
+  "ping",
+  "traceroute",
+]);
+/** Bare-host tools that do not accept local filenames as positional arguments. */
+const STRICT_BARE_HOST_BINS = new Set([
+  "curl",
+  "wget",
+  "nmap",
+  "httpx",
+  "httpx-toolkit",
+  "httpx-pd",
+  "whatweb",
+  "nikto",
+  "dig",
+  "whois",
+  "ping",
+  "traceroute",
+]);
+const LIST_FLAG_TARGET_BINS = new Set([
+  "httpx",
+  "httpx-toolkit",
+  "httpx-pd",
+  "nuclei",
+  "katana",
+  "dalfox",
+]);
+const DOMAIN_FLAG_D_BINS = new Set(["dig", "whois", "subfinder", "dnsx", "kerbrute", "gobuster"]);
+const LOCAL_NON_NET_BINS = new Set([
+  "cat", "head", "tail", "ls", "find", "grep", "rg", "wc", "file",
+  "bash", "sh", "python3", "ctf-python", "mkdir", "chmod", "tee", "rm", "cp", "mv",
+  "jq", "base64", "sed", "awk", "sort", "uniq", "tr", "cut", "xargs",
+  "xxd", "hexdump", "od", "sha256sum", "md5sum", "strings", "zip", "unzip", "7z", "tar",
+  "readelf", "objdump", "nm", "ldd", "gdb", "checksec", "r2", "rabin2", "rasm2", "radiff2",
+  "strace", "ltrace", "patchelf", "ROPgadget", "one_gadget", "gcc", "g++", "make",
+  "binwalk", "foremost", "exiftool", "steghide", "stegseek", "zsteg", "pngcheck",
+  "identify", "convert", "ffmpeg", "ffprobe", "zbarimg", "tesseract", "zipinfo",
+  "qpdf", "pdfinfo", "pdftotext", "pdftoppm", "tshark", "tcpdump", "capinfos", "john", "hashcat", "gp",
+]);
+const ALLOWED_PROXY_SCHEMES = new Set(["http:", "https:", "socks4:", "socks4a:", "socks5:", "socks5h:"]);
+const PROXY_FLAG_NAMES = new Set([
+  "proxy",
+  "proxy1.0",
+  "preproxy",
+  "socks4",
+  "socks4a",
+  "socks5",
+  "socks5-hostname",
+  "http-proxy",
+  "https-proxy",
+  "socks-proxy",
+  "all-proxy",
+  "proxies",
+  "useproxy",
+  "replay-proxy",
+]);
+const CURL_BOOL_SHORT_FLAGS = new Set([
+  "p", "Z", "B", "a", "s", "S", "k", "L", "i", "I", "v", "N", "f", "g", "G", "O", "J",
+  "0", "1", "2", "3", "4", "6", "q", "l", "n", "R", "j", "M", "V", "#",
+]);
+const WGET_BOOL_SHORT_FLAGS = new Set([
+  "q", "v", "c", "b", "d", "H", "F", "r", "k", "p", "N", "m", "S", "E", "4", "6", "K", "x",
+]);
+const GOBUSTER_BOOL_SHORT_FLAGS = new Set([
+  "k", "q", "z", "v", "r", "n", "e", "l", "f",
+]);
+const SQLMAP_BOOL_SHORT_FLAGS = new Set(["a", "b", "f", "o"]);
+const NON_TARGET_VALUE_FLAGS_BY_BIN: Record<string, ReadonlySet<string>> = {
+  curl: new Set([
+    "H", "header", "b", "cookie", "c", "cookie-jar",
+    "d", "data", "data-raw", "data-binary", "data-urlencode", "data-ascii", "json",
+    "A", "user-agent", "X", "request", "F", "form", "form-string",
+    "o", "output", "D", "dump-header", "T", "upload-file",
+    "u", "user", "U", "proxy-user", "proxy-header",
+    "w", "write-out", "e", "referer", "E", "cert", "key", "cacert", "capath",
+    "m", "max-time", "connect-timeout", "r", "range", "K", "config",
+    "retry", "retry-delay", "retry-max-time", "max-redirs", "limit-rate",
+    "trace", "trace-ascii", "stderr",
+  ]),
+  wget: new Set([
+    "O", "output-document", "o", "output-file", "a", "append-output",
+    "P", "directory-prefix", "U", "user-agent", "t", "tries",
+    "T", "timeout", "dns-timeout", "connect-timeout", "read-timeout",
+    "w", "wait", "waitretry", "limit-rate", "Q", "quota", "l", "level",
+    "i", "input-file", "header", "method",
+    "post-data", "post-file", "body-data", "body-file",
+    "load-cookies", "save-cookies",
+    "user", "password", "http-user", "http-password", "proxy-user", "proxy-password",
+    "certificate", "private-key", "ca-certificate", "ca-directory",
+  ]),
+  ffuf: new Set([
+    "w", "H", "b", "d", "X", "o", "of", "od",
+    "mc", "fc", "ms", "fs", "fw", "ml", "fl", "mw", "mr", "fr", "mt", "ft",
+    "e", "t", "rate", "p", "timeout", "maxtime", "maxtime-job",
+    "mode", "input-cmd", "input-num", "request", "request-proto", "config",
+  ]),
+  feroxbuster: new Set([
+    "w", "wordlist", "H", "header", "b", "cookies", "x", "extensions",
+    "o", "output", "t", "threads", "d", "depth", "s", "status-codes",
+    "C", "filter-status", "S", "filter-size", "W", "filter-words",
+    "L", "filter-lines", "X", "filter-regex", "T", "timeout",
+    "a", "user-agent", "m", "methods", "data", "rate-limit", "time-limit",
+    "config", "scan-limit", "parallel", "replay-codes",
+  ]),
+  gobuster: new Set([
+    "w", "wordlist", "H", "headers", "b", "status-codes-blacklist",
+    "s", "status-codes", "c", "cookies", "a", "useragent", "x", "extensions",
+    "o", "output", "t", "threads", "m", "method",
+    "timeout", "delay", "exclude-length", "U", "username", "P", "password", "pattern",
+  ]),
+  nmap: new Set([
+    "p", "exclude-ports", "top-ports",
+    "oN", "oX", "oG", "oA", "oS",
+    "script", "script-args", "script-args-file",
+    "T", "iL", "max-retries", "host-timeout", "scan-delay",
+    "min-rate", "max-rate", "datadir", "e", "g", "source-port",
+  ]),
+  sqlmap: new Set([
+    "data", "cookie", "headers", "H", "user-agent", "A", "method",
+    "param-del", "p", "dbms", "os", "technique", "level", "risk",
+    "threads", "timeout", "retries", "delay", "prefix", "suffix", "tamper",
+    "output-dir", "r", "l", "m", "c", "D", "T", "C",
+    "sql-query", "file-read", "file-write", "file-dest", "os-cmd",
+    "auth-type", "auth-cred",
+  ]),
+  nuclei: new Set([
+    "t", "templates", "w", "workflows", "tags", "etags", "severity", "s", "es",
+    "id", "eid", "H", "header", "o", "output", "je", "jsonl-export",
+    "me", "markdown-export", "rl", "rate-limit", "c", "concurrency",
+    "bs", "bulk-size", "timeout", "retries", "l", "list", "config", "var",
+  ]),
+  httpx: new Set([
+    "l", "x", "p", "ports", "path", "body", "H", "header", "o", "output",
+    "mc", "fc", "ms", "mr", "fs", "fr", "t", "threads", "rl", "rate-limit",
+    "timeout", "retries", "oa", "srd",
+  ]),
+  nikto: new Set([
+    "o", "output", "Format", "F", "p", "port", "id", "useragent",
+    "Tuning", "Plugins", "Pause", "timeout", "maxtime", "config", "Save",
+  ]),
+  whatweb: new Set([
+    "i", "input-file", "a", "aggression", "U", "user-agent", "u", "user",
+    "t", "max-threads", "H", "header", "cookie",
+    "log-brief", "log-verbose", "log-xml", "log-json", "log-sql", "log-object",
+  ]),
+  kerbrute: new Set([
+    "t", "threads", "delay", "o", "output", "user", "hash-file",
+  ]),
+  subfinder: new Set([
+    "o", "output", "t", "timeout", "rl", "rate-limit", "r", "rL",
+    "config", "pc", "sources", "exclude-sources",
+  ]),
+  dnsx: new Set([
+    "o", "output", "t", "rl", "r", "l", "w",
+  ]),
+  ping: new Set(["c", "i", "W", "w", "s", "t", "I"]),
+  dig: new Set(["p", "t", "c", "k"]),
+  whois: new Set(["p"]),
+};
+const LOCAL_FILE_EXTENSIONS = new Set([
+  ".txt", ".json", ".xml", ".yaml", ".yml", ".py", ".sh", ".js", ".mjs", ".ts",
+  ".html", ".htm", ".css", ".csv", ".log", ".out", ".err", ".pcap", ".pcapng", ".cap",
+  ".zip", ".tar", ".gz", ".tgz", ".elf", ".exe", ".dll", ".so", ".bin", ".pem",
+  ".crt", ".key", ".csr", ".db", ".sqlite", ".md", ".conf", ".cfg", ".ini",
+  ".wordlist", ".dic", ".lst", ".gnmap", ".nse",
+]);
+
+function denyEgressArg(message: string): never {
+  throw new DomainError("egress_denied", message, "denied");
+}
+
+function intToIpv4(n: number): string {
+  const u = n >>> 0;
+  return `${(u >>> 24) & 255}.${(u >>> 16) & 255}.${(u >>> 8) & 255}.${u & 255}`;
+}
+
+function ipv4CidrBounds(raw: string): [string, string] | null {
+  const m = raw.match(/^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})$/);
+  if (!m) return null;
+  const base = ipv4ToInt(m[1]!);
+  const bits = Number(m[2]);
+  if (base === null || !Number.isInteger(bits) || bits < 0 || bits > 32) return null;
+  const mask = bits === 0 ? 0 : bits === 32 ? 0xffffffff : (~((1 << (32 - bits)) - 1)) >>> 0;
+  const first = (base & mask) >>> 0;
+  const last = (first | (~mask >>> 0)) >>> 0;
+  return [intToIpv4(first), intToIpv4(last)];
+}
+
+function parseNmapOctetRange(part: string): [number, number] | null {
+  if (part === "*") return [0, 255];
+  let min = 255;
+  let max = 0;
+  for (const seg of part.split(",")) {
+    if (!seg) return null;
+    if (/^\d{1,3}$/.test(seg)) {
+      const v = Number(seg);
+      if (v < 0 || v > 255) return null;
+      if (v < min) min = v;
+      if (v > max) max = v;
+      continue;
+    }
+    const rm = seg.match(/^(\d{1,3})?-(\d{1,3})?$/);
+    if (!rm || (!rm[1] && !rm[2])) return null;
+    const lo = rm[1] ? Number(rm[1]) : 0;
+    const hi = rm[2] ? Number(rm[2]) : 255;
+    if (lo < 0 || lo > 255 || hi < 0 || hi > 255) return null;
+    const a = Math.min(lo, hi);
+    const b = Math.max(lo, hi);
+    if (a < min) min = a;
+    if (b > max) max = b;
+  }
+  return min <= max ? [min, max] : null;
+}
+
+function ipv4RangeBounds(raw: string): [string, string] | null {
+  const full = raw.match(/^(\d{1,3}(?:\.\d{1,3}){3})-(\d{1,3}(?:\.\d{1,3}){3})$/);
+  if (full) {
+    if (ipv4ToInt(full[1]!) !== null && ipv4ToInt(full[2]!) !== null) {
+      return [full[1]!, full[2]!];
+    }
+    return null;
+  }
+  const parts = raw.split(".");
+  if (parts.length !== 4) return null;
+  if (!parts.some((p) => p.includes("-") || p.includes(",") || p === "*")) return null;
+  const mins: number[] = [];
+  const maxs: number[] = [];
+  for (const p of parts) {
+    const r = parseNmapOctetRange(p);
+    if (!r) return null;
+    mins.push(r[0]);
+    maxs.push(r[1]);
+  }
+  return [mins.join("."), maxs.join(".")];
+}
+
+function isStandaloneIpv4(raw: string): boolean {
+  const m = raw.match(STANDALONE_IPV4_RE);
+  if (!m) return false;
+  if (ipv4ToInt(m[1]!) === null) return false;
+  if (m[2] !== undefined) {
+    const p = Number(m[2]);
+    if (!Number.isInteger(p) || p < 1 || p > 65535) return false;
+  }
+  return true;
+}
+
+function extractIpv4Targets(bin: string, raw: string): string[] | null {
+  if (isStandaloneIpv4(raw)) return [raw];
+  const allowCidr = bin !== "curl" && bin !== "wget";
+  if (allowCidr) {
+    const cidr = ipv4CidrBounds(raw);
+    if (cidr) return cidr[0] === cidr[1] ? [cidr[0]] : [cidr[0], cidr[1]];
+  }
+  const range = ipv4RangeBounds(raw);
+  if (range) return range[0] === range[1] ? [range[0]] : [range[0], range[1]];
+  const m = raw.match(IPV4_WITH_SUFFIX_RE);
+  if (m && ipv4ToInt(m[1]!) !== null) {
+    if (m[2] !== undefined) {
+      const p = Number(m[2]);
+      if (!Number.isInteger(p) || p < 1 || p > 65535) return null;
+    }
+    return [`http://${raw}`];
+  }
+  const v6 = raw.match(IPV6_LITERAL_TARGET_RE);
+  if (v6) {
+    if (v6[1] !== undefined) {
+      const p = Number(v6[1]);
+      if (!Number.isInteger(p) || p < 1 || p > 65535) return null;
+    }
+    return [raw.includes("/") || raw.includes("?") || raw.includes("#") ? `http://${raw}` : raw];
+  }
+  return null;
+}
+
+function hasLocalFileExtension(raw: string): boolean {
+  const withoutPort = raw.replace(/:\d{1,5}$/, "").replace(/\.$/, "").toLowerCase();
+  const dot = withoutPort.lastIndexOf(".");
+  if (dot < 0) return false;
+  return LOCAL_FILE_EXTENSIONS.has(withoutPort.slice(dot));
+}
+
+function isLocalPathLike(raw: string): boolean {
+  return raw.startsWith("/") || raw.startsWith("./") || raw.startsWith("../") || raw.startsWith("~");
+}
+
+function isPureHelpOrVersionArgs(args: string[]): boolean {
+  if (args.length === 0) return false;
+  return args.every((a) => a === "--help" || a === "-h" || a === "--version" || a === "-V" || a === "-VV");
+}
+
+function normalizeFlagName(flag: string): string {
+  return flag.startsWith("--") ? flag.slice(2) : flag.startsWith("-") ? flag.slice(1) : flag;
+}
+
+function extractAnySchemeUrls(token: string): string[] {
+  if (!token.includes("://")) return [];
+  const results: string[] = [];
+  for (const m of token.matchAll(ANY_SCHEME_URL_GLOBAL_RE)) {
+    let url = m[0];
+    if (m.index === 1 && token.startsWith("-") && !token.startsWith("--")) {
+      const sep = url.indexOf("://");
+      const schemePart = url.slice(0, sep);
+      if (!EXACT_KNOWN_SCHEME_RE.test(schemePart)) {
+        const stripped = schemePart.match(ATTACHED_KNOWN_SCHEME_RE);
+        if (stripped?.[1]) {
+          url = `${stripped[1]}${url.slice(sep)}`;
+        }
+      }
+    }
+    results.push(url);
+  }
+  return results;
+}
+
+function isShorthandIpv4Target(raw: string): boolean {
+  if (!raw || isLocalPathLike(raw)) return false;
+  const splitIdx = raw.search(/[/?#]/);
+  const authority = splitIdx >= 0 ? raw.slice(0, splitIdx) : raw;
+  if (!authority) return false;
+  const atIdx = authority.lastIndexOf("@");
+  const hostPort = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+  const hp = hostPort.match(/^([^:]+?)(?::(\d{1,5}))?$/);
+  if (!hp) return false;
+  const host = hp[1]!;
+  if (hp[2] !== undefined) {
+    const p = Number(hp[2]);
+    if (!Number.isInteger(p) || p < 1 || p > 65535) return false;
+  }
+  if (/^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(host) && ipv4ToInt(host) !== null) {
+    return false;
+  }
+  const parts = host.split(".");
+  if (parts.length < 1 || parts.length > 4) return false;
+  return parts.every((p) => /^(?:0[xX][0-9a-fA-F]+|0[0-7]+|\d+)$/.test(p));
+}
+
+function extractBareDomainTarget(raw: string, allowLocalFileExt = false): string | null {
+  if (!raw || isLocalPathLike(raw)) return null;
+  const splitIdx = raw.search(/[/?#]/);
+  const authority = splitIdx >= 0 ? raw.slice(0, splitIdx) : raw;
+  const suffix = splitIdx >= 0 ? raw.slice(splitIdx) : "";
+  if (!authority) return null;
+  const atIdx = authority.lastIndexOf("@");
+  const hostPort = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+  const hp = hostPort.match(/^([^:]+?)(?::(\d{1,5}))?$/);
+  if (!hp) return null;
+  const rawHost = hp[1]!;
+  const portStr = hp[2];
+  if (portStr !== undefined) {
+    const p = Number(portStr);
+    if (!Number.isInteger(p) || p < 1 || p > 65535) return null;
+  }
+  const hasTrailingDot = rawHost.endsWith(".");
+  const host = hasTrailingDot ? rawHost.slice(0, -1) : rawHost;
+  if (atIdx >= 0 && ipv4ToInt(host) !== null) {
+    const hostWithPort = portStr ? `${host}:${portStr}` : host;
+    return suffix || portStr ? `http://${hostWithPort}${suffix}` : hostWithPort;
+  }
+  if (!BARE_DOMAIN_HOST_RE.test(host)) return null;
+  // Only treat LOCAL_FILE_EXTENSIONS as local files when token is a bare filename with no :port, no /path, no @, and no trailing dot.
+  if (!allowLocalFileExt && !suffix && portStr === undefined && atIdx < 0 && !hasTrailingDot && hasLocalFileExtension(host)) {
+    return null;
+  }
+  const hostWithPort = portStr ? `${host}:${portStr}` : host;
+  return suffix || portStr ? `http://${hostWithPort}${suffix}` : hostWithPort;
+}
+
+function parseProxyTarget(raw: string | undefined, flag: string): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) denyEgressArg(`missing or empty proxy target for ${flag}`);
+  if (/[\s\0;|`]/.test(trimmed) || trimmed.includes("$(") || trimmed.includes("${")) {
+    denyEgressArg(`invalid proxy target for ${flag}`);
+  }
+  const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed);
+  let origProtocol = "";
+  let url: URL;
+  try {
+    if (hasScheme) {
+      const parsed = new URL(trimmed);
+      origProtocol = parsed.protocol;
+      if (!ALLOWED_PROXY_SCHEMES.has(origProtocol)) {
+        denyEgressArg(`disallowed proxy protocol ${origProtocol} for ${flag}`);
+      }
+      url = origProtocol === "http:" || origProtocol === "https:"
+        ? parsed
+        : new URL(`http://${trimmed.slice(trimmed.indexOf("://") + 3)}`);
+    } else {
+      url = new URL(`http://${trimmed}`);
+    }
+  } catch (err) {
+    if (err instanceof DomainError) throw err;
+    denyEgressArg(`malformed proxy target for ${flag}: ${trimmed}`);
+  }
+  const rawHost = url.hostname.toLowerCase();
+  const host = rawHost.startsWith("[") ? rawHost : rawHost.replace(/\.$/, "");
+  if (!host || !/^[a-z0-9._:\[\]-]+$/.test(host)) {
+    denyEgressArg(`invalid proxy host for ${flag}: ${trimmed}`);
+  }
+  const defaultPort = origProtocol === "https:" ? 443 : origProtocol === "http:" ? 80 : 1080;
+  const port = url.port ? Number(url.port) : defaultPort;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    denyEgressArg(`invalid proxy port for ${flag}: ${trimmed}`);
+  }
+  return `http://${host}:${port}`;
+}
+
+function splitColonFields(raw: string): string[] | null {
+  const fields: string[] = [];
+  let cur = "";
+  let inBracket = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (ch === "[") {
+      if (inBracket) return null;
+      inBracket = true;
+      cur += ch;
+    } else if (ch === "]") {
+      if (!inBracket) return null;
+      inBracket = false;
+      cur += ch;
+    } else if (ch === ":" && !inBracket) {
+      fields.push(cur);
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  if (inBracket) return null;
+  fields.push(cur);
+  return fields;
+}
+
+function parseResolveTargets(raw: string | undefined): string[] {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) denyEgressArg("missing or empty --resolve value");
+  const normalized = trimmed.startsWith("+") ? trimmed.slice(1) : trimmed;
+  const hostEnd = normalized.startsWith("[") ? normalized.indexOf("]:") : normalized.indexOf(":");
+  if (hostEnd <= 0) denyEgressArg(`malformed --resolve value: ${trimmed}`);
+  const firstColon = normalized.startsWith("[") ? hostEnd + 1 : hostEnd;
+  const secondColon = normalized.indexOf(":", firstColon + 1);
+  if (secondColon <= firstColon + 1) denyEgressArg(`malformed --resolve value: ${trimmed}`);
+  const portStr = normalized.slice(firstColon + 1, secondColon);
+  if (!/^\d{1,5}$/.test(portStr)) denyEgressArg(`invalid --resolve port: ${trimmed}`);
+  const port = Number(portStr);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    denyEgressArg(`invalid --resolve port: ${trimmed}`);
+  }
+  const addrsRaw = normalized.slice(secondColon + 1);
+  if (!addrsRaw) denyEgressArg(`missing --resolve address: ${trimmed}`);
+  const targets: string[] = [];
+  for (const part of addrsRaw.split(",")) {
+    const addr = part.trim();
+    if (!addr) denyEgressArg(`empty --resolve address: ${trimmed}`);
+    if (ipv4ToInt(addr) !== null) {
+      targets.push(`http://${addr}:${port}`);
+    } else if (/^\[[0-9a-fA-F:]+\]$/.test(addr)) {
+      targets.push(`http://${addr}:${port}`);
+    } else if (/^[0-9a-fA-F:]+$/.test(addr) && addr.includes(":")) {
+      targets.push(`http://[${addr}]:${port}`);
+    } else {
+      denyEgressArg(`invalid --resolve address: ${addr}`);
+    }
+  }
+  return targets;
+}
+
+function parseConnectToTargets(raw: string | undefined): string[] {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) denyEgressArg("missing or empty --connect-to value");
+  const fields = splitColonFields(trimmed);
+  if (!fields || fields.length !== 4) {
+    denyEgressArg(`malformed --connect-to value: ${trimmed}`);
+  }
+  const [host1, port1, host2, port2] = fields as [string, string, string, string];
+  const targetHostRaw = (host2 || host1).trim();
+  if (!targetHostRaw) {
+    denyEgressArg(`--connect-to requires an explicit target host: ${trimmed}`);
+  }
+  const targetHost = targetHostRaw.startsWith("[") ? targetHostRaw : targetHostRaw.replace(/\.$/, "");
+  if (!/^[A-Za-z0-9._:\[\]-]+$/.test(targetHost)) {
+    denyEgressArg(`invalid --connect-to target host: ${trimmed}`);
+  }
+  const effectivePortRaw = (port2 || port1).trim();
+  let portPart = "";
+  if (effectivePortRaw) {
+    if (!/^\d{1,5}$/.test(effectivePortRaw)) {
+      denyEgressArg(`invalid --connect-to target port: ${trimmed}`);
+    }
+    const p = Number(effectivePortRaw);
+    if (!Number.isInteger(p) || p < 1 || p > 65535) {
+      denyEgressArg(`invalid --connect-to target port: ${trimmed}`);
+    }
+    portPart = `:${p}`;
+  }
+  return [`http://${targetHost}${portPart}`];
+}
+
+const SSH_BOOL_SHORT_FLAGS = new Set([
+  "4", "6", "A", "a", "C", "f", "G", "g", "K", "k", "M", "N", "n", "q", "s", "T", "t", "V", "v", "X", "x", "Y", "y",
+]);
+const SCP_BOOL_SHORT_FLAGS = new Set(["3", "4", "6", "A", "B", "C", "O", "p", "q", "R", "r", "s", "T", "v"]);
+const NC_BOOL_SHORT_FLAGS = new Set([
+  "4", "6", "b", "C", "d", "D", "F", "h", "k", "n", "N", "r", "t", "u", "U", "v", "V", "z", "Z",
+]);
+const FEROXBUSTER_SHORT_VALUE_FLAGS = new Set([
+  "w", "H", "b", "x", "o", "t", "d", "s", "C", "S", "W", "L", "X", "T", "a", "m", "R", "N", "G",
+]);
+
+function assertNoFileSourcedTargetFlags(bin: string, args: string[]): void {
+  if (bin === "netexec") {
+    const parsed = parseNetexecArgs(args);
+    if (parsed.fileTargets.length > 0) {
+      denyEgressArg(`netexec file target list is not allowed under egress allowlist: ${parsed.fileTargets[0]}`);
+    }
+  }
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--") break;
+    if (!a.startsWith("-")) continue;
+    const eqIdx = a.indexOf("=");
+    const hasFlagEq = eqIdx > 0 && FLAG_EQ_PREFIX_RE.test(a.slice(0, eqIdx));
+    const flagName = hasFlagEq ? a.slice(0, eqIdx) : a;
+    const norm = normalizeFlagName(flagName);
+
+    if (bin === "curl") {
+      if (norm === "K" || norm === "config") {
+        denyEgressArg(`file-sourced target flag ${flagName} is not allowed under egress allowlist`);
+      }
+      if (!a.startsWith("--")) {
+        const kIdx = a.indexOf("K", 1);
+        if (kIdx >= 1 && [...a.slice(1, kIdx)].every((ch) => CURL_BOOL_SHORT_FLAGS.has(ch))) {
+          denyEgressArg(`file-sourced target flag ${a} is not allowed under egress allowlist`);
+        }
+      }
+      continue;
+    }
+
+    if (bin === "wget") {
+      if (norm === "i" || norm === "input-file") {
+        denyEgressArg(`file-sourced target flag ${flagName} is not allowed under egress allowlist`);
+      }
+      if (!a.startsWith("--")) {
+        const iIdx = a.indexOf("i", 1);
+        if (iIdx >= 1 && [...a.slice(1, iIdx)].every((ch) => WGET_BOOL_SHORT_FLAGS.has(ch))) {
+          denyEgressArg(`file-sourced target flag ${a} is not allowed under egress allowlist`);
+        }
+      }
+      continue;
+    }
+
+    if (bin === "nmap") {
+      if (norm === "iL" || norm === "iR" || (!a.startsWith("--") && (a.startsWith("-iL") || a.startsWith("-iR")))) {
+        denyEgressArg(`file-sourced target flag ${flagName} is not allowed under egress allowlist`);
+      }
+      continue;
+    }
+
+    if (bin === "feroxbuster") {
+      if (norm === "stdin" || norm === "config" || norm === "resume-from") {
+        denyEgressArg(`file-sourced target flag ${flagName} is not allowed under egress allowlist`);
+      }
+      continue;
+    }
+
+    if (bin === "subfinder") {
+      if (
+        norm === "dL" ||
+        norm === "list" ||
+        norm === "config" ||
+        norm === "pc" ||
+        norm === "provider-config" ||
+        (!a.startsWith("--") &&
+          (a.startsWith("-dL") || a.startsWith("-pc") || a.startsWith("-config") || a.startsWith("-provider-config")))
+      ) {
+        denyEgressArg(`file-sourced target flag ${flagName} is not allowed under egress allowlist`);
+      }
+      continue;
+    }
+
+    if (bin === "ssh" || bin === "scp") {
+      if (norm === "F" || (!a.startsWith("--") && a.startsWith("-F"))) {
+        denyEgressArg(`${bin} config file flag ${flagName} is not allowed under egress allowlist`);
+      }
+      if (!a.startsWith("--")) {
+        const bools = bin === "ssh" ? SSH_BOOL_SHORT_FLAGS : SCP_BOOL_SHORT_FLAGS;
+        const fIdx = a.indexOf("F", 1);
+        if (fIdx >= 1 && [...a.slice(1, fIdx)].every((ch) => bools.has(ch))) {
+          denyEgressArg(`${bin} config file flag ${a} is not allowed under egress allowlist`);
+        }
+      }
+      continue;
+    }
+
+    if (bin === "nc" || bin === "ncat") {
+      if (norm === "l" || norm === "listen") {
+        denyEgressArg(`${bin} listen mode (${flagName}) is not allowed under egress allowlist`);
+      }
+      if (!a.startsWith("--")) {
+        const lIdx = a.indexOf("l", 1);
+        if (lIdx >= 1 && [...a.slice(1, lIdx)].every((ch) => NC_BOOL_SHORT_FLAGS.has(ch))) {
+          denyEgressArg(`${bin} listen mode (${a}) is not allowed under egress allowlist`);
+        }
+      }
+      continue;
+    }
+
+    if (LIST_FLAG_TARGET_BINS.has(bin)) {
+      if (norm === "l" || norm === "list") {
+        denyEgressArg(`file-sourced target flag ${flagName} is not allowed under egress allowlist`);
+      }
+    }
+  }
+}
+
+function consumesNonTargetValue(bin: string, flag: string): boolean {
+  const canonicalBin = bin === "httpx-toolkit" || bin === "httpx-pd" ? "httpx" : bin;
+  const binFlags = NON_TARGET_VALUE_FLAGS_BY_BIN[canonicalBin];
+  if (!binFlags) return false;
+  return binFlags.has(normalizeFlagName(flag));
+}
+
+/**
+ * Extract genuine network targets from CLI arguments without mistaking local
+ * filenames (wordlist.txt, payload.json, exp.py) or POST bodies (`curl -d`)
+ * for DNS hostnames.
+ */
+export function extractNetTargetsFromArgs(bin: string, args: string[]): string[] {
+  if (bin === "ldapsearch") return extractLdapsearchTargets(args);
+  if (bin === "smbclient") return extractSmbclientTargets(args);
+  if (bin === "rpcclient") return extractRpcclientTargets(args);
+  if (bin === "ssh" || bin === "scp") return extractSshScpTargets(bin, args);
+  if (bin === "netexec") return parseNetexecArgs(args).targets;
+  if (bin === "git") return parseGitArgs(args).targets;
+  if (bin === "interactsh-client") return extractInteractshTargets(args);
+  if (TCP_CLIENT_BINS.has(bin)) return tcpDestsFromArgs(bin, args, false);
+
+  const out = new Set<string>();
+  const addAnySchemeUrls = (token: string): boolean => {
+    const urls = extractAnySchemeUrls(token);
+    for (const u of urls) out.add(u);
+    return urls.length > 0;
+  };
+  const addTargetFlagValue = (val: string, allowSingleLabel = true): void => {
+    const trimmed = val.trim();
+    if (!trimmed || trimmed.startsWith("-")) return;
+    if (ANY_SCHEME_URL_START_RE.test(trimmed)) {
+      if (isShorthandIpv4Url(trimmed)) {
+        denyEgressArg(`shorthand IPv4 target is not allowed: ${trimmed}`);
+      }
+      out.add(trimmed);
+      return;
+    }
+    if (addAnySchemeUrls(trimmed)) return;
+    if (isShorthandIpv4Target(trimmed)) {
+      denyEgressArg(`shorthand IPv4 target is not allowed: ${trimmed}`);
+    }
+    const ipTargets = extractIpv4Targets(bin, trimmed);
+    if (ipTargets) {
+      for (const t of ipTargets) out.add(t);
+      return;
+    }
+    if (isLocalPathLike(trimmed)) return;
+    const bare = extractBareDomainTarget(trimmed, true);
+    if (bare) {
+      out.add(bare);
+      return;
+    }
+    if (!allowSingleLabel) return;
+    const splitIdx = trimmed.search(/[/?#]/);
+    const authority = splitIdx >= 0 ? trimmed.slice(0, splitIdx) : trimmed;
+    const suffix = splitIdx >= 0 ? trimmed.slice(splitIdx) : "";
+    const hasPort = /:\d{1,5}$/.test(authority);
+    if (!authority) return;
+    const normAuth = authority.replace(/^([^:]+?)\.(?=:\d{1,5}$|$)/, "$1");
+    if (/^[A-Za-z0-9.-]+(?::\d{1,5})?$/.test(normAuth)) {
+      out.add(suffix || hasPort ? `http://${normAuth}${suffix}` : normAuth);
+    }
+  };
+  const addDomainListValue = (val: string): void => {
+    for (const part of val.split(",")) {
+      if (part.trim()) addTargetFlagValue(part.trim());
+    }
+  };
+  const isTargetFlagName = (norm: string): boolean =>
+    norm === "url" ||
+    norm === "host" ||
+    norm === "target" ||
+    (norm === "u" && bin !== "curl" && bin !== "whatweb" && !LOCAL_NON_NET_BINS.has(bin)) ||
+    (norm === "h" && bin !== "curl" && bin !== "wget" && !LOCAL_NON_NET_BINS.has(bin)) ||
+    ((norm === "d" || norm === "domain") && DOMAIN_FLAG_D_BINS.has(bin)) ||
+    (norm === "dc" && bin === "kerbrute");
+
+  let afterDoubleDash = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+
+    if (!afterDoubleDash && a === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+
+    if (!afterDoubleDash && a.startsWith("-")) {
+      const eqIdx = a.indexOf("=");
+      const hasFlagEq = eqIdx > 0 && FLAG_EQ_PREFIX_RE.test(a.slice(0, eqIdx));
+      const flagName = hasFlagEq ? a.slice(0, eqIdx) : a;
+      const eqVal = hasFlagEq ? a.slice(eqIdx + 1) : undefined;
+      const norm = normalizeFlagName(flagName);
+
+      if (norm === "resolve") {
+        const val = hasFlagEq ? eqVal : args[++i];
+        for (const t of parseResolveTargets(val)) out.add(t);
+        continue;
+      }
+      if (norm === "connect-to") {
+        const val = hasFlagEq ? eqVal : args[++i];
+        for (const t of parseConnectToTargets(val)) out.add(t);
+        continue;
+      }
+      if (norm === "doh-url") {
+        const val = hasFlagEq ? eqVal : args[++i];
+        if (!val || !val.trim()) denyEgressArg("missing or empty --doh-url value");
+        addTargetFlagValue(val);
+        continue;
+      }
+
+      if (PROXY_FLAG_NAMES.has(norm)) {
+        const val = hasFlagEq ? eqVal : args[++i];
+        out.add(parseProxyTarget(val, flagName));
+        continue;
+      }
+
+      if (bin === "feroxbuster" && !a.startsWith("--") && a.length > 1) {
+        for (let j = 1; j < a.length; j++) {
+          const ch = a[j]!;
+          if (ch === "u") {
+            const rest = a.slice(j + 1);
+            const val = rest.length > 0 ? (rest.startsWith("=") ? rest.slice(1) : rest) : args[++i];
+            if (val !== undefined) addTargetFlagValue(val, true);
+            break;
+          }
+          if (ch === "p" || ch === "P") {
+            const rest = a.slice(j + 1);
+            const val = rest.length > 0 ? (rest.startsWith("=") ? rest.slice(1) : rest) : args[++i];
+            out.add(parseProxyTarget(val, `-${ch}`));
+            break;
+          }
+          if (FEROXBUSTER_SHORT_VALUE_FLAGS.has(ch)) {
+            if (j + 1 === a.length && i + 1 < args.length) {
+              const next = args[i + 1];
+              if (next !== undefined && !next.startsWith("-") && !ANY_SCHEME_URL_TEST_RE.test(next)) {
+                i++;
+              }
+            }
+            break;
+          }
+        }
+        continue;
+      }
+
+      if (bin === "gobuster") {
+        if (norm === "p") {
+          const val = hasFlagEq ? eqVal : args[++i];
+          out.add(parseProxyTarget(val, flagName));
+          continue;
+        }
+        if (a.startsWith("-p") && !a.startsWith("--") && a.length > 2) {
+          const rest = a.slice(2);
+          out.add(parseProxyTarget(rest.startsWith("=") ? rest.slice(1) : rest, "-p"));
+          continue;
+        }
+        if (!a.startsWith("--")) {
+          const pIdx = a.indexOf("p", 1);
+          if (pIdx > 1 && [...a.slice(1, pIdx)].every((ch) => GOBUSTER_BOOL_SHORT_FLAGS.has(ch))) {
+            const rest = a.slice(pIdx + 1);
+            const val = rest.length === 0 ? args[++i] : rest.startsWith("=") ? rest.slice(1) : rest;
+            out.add(parseProxyTarget(val, "-p"));
+            continue;
+          }
+        }
+      }
+
+      if (bin === "subfinder") {
+        if (norm === "d" || norm === "domain") {
+          const val = hasFlagEq ? eqVal : args[++i];
+          if (val !== undefined) addDomainListValue(val);
+          continue;
+        }
+        if (a.startsWith("-d") && !a.startsWith("--") && !a.startsWith("-dL") && !a.startsWith("-domain") && a.length > 2) {
+          const rest = a.slice(2);
+          addDomainListValue(rest.startsWith("=") ? rest.slice(1) : rest);
+          continue;
+        }
+      }
+
+      if (bin === "curl" || bin === "ffuf") {
+        if (norm === "x") {
+          const val = hasFlagEq ? eqVal : args[++i];
+          out.add(parseProxyTarget(val, flagName));
+          continue;
+        }
+        if (a.startsWith("-x") && !a.startsWith("--") && a.length > 2) {
+          const rest = a.slice(2);
+          out.add(parseProxyTarget(rest.startsWith("=") ? rest.slice(1) : rest, "-x"));
+          continue;
+        }
+        if (bin === "curl" && !a.startsWith("--")) {
+          const xIdx = a.indexOf("x", 1);
+          if (xIdx > 1 && [...a.slice(1, xIdx)].every((ch) => CURL_BOOL_SHORT_FLAGS.has(ch))) {
+            const rest = a.slice(xIdx + 1);
+            const val = rest.length === 0 ? args[++i] : rest.startsWith("=") ? rest.slice(1) : rest;
+            out.add(parseProxyTarget(val, "-x"));
+            continue;
+          }
+        }
+      }
+
+      if (bin === "wget") {
+        let wgetExecCmd: string | undefined;
+        if (norm === "e" || norm === "execute") {
+          wgetExecCmd = hasFlagEq ? (eqVal ?? "") : (args[++i] ?? "");
+        } else if (a.startsWith("-e") && !a.startsWith("--") && a.length > 2) {
+          wgetExecCmd = a.slice(2);
+        } else if (!a.startsWith("--")) {
+          const eIdx = a.indexOf("e", 1);
+          if (eIdx > 1 && [...a.slice(1, eIdx)].every((ch) => WGET_BOOL_SHORT_FLAGS.has(ch))) {
+            const rest = a.slice(eIdx + 1);
+            wgetExecCmd = rest.length === 0 ? (args[++i] ?? "") : rest.startsWith("=") ? rest.slice(1) : rest;
+          }
+        }
+        if (wgetExecCmd !== undefined) {
+          const pm = wgetExecCmd.match(/^\s*(?:https?|ftp|all)[_-]?proxy\s*=\s*(.+)$/i);
+          if (pm) {
+            out.add(parseProxyTarget(pm[1], flagName));
+          } else {
+            addAnySchemeUrls(wgetExecCmd);
+          }
+          continue;
+        }
+      }
+
+      if (bin === "sqlmap" && !a.startsWith("--")) {
+        const uIdx = a.indexOf("u", 1);
+        if (uIdx > 1 && [...a.slice(1, uIdx)].every((ch) => SQLMAP_BOOL_SHORT_FLAGS.has(ch))) {
+          const rest = a.slice(uIdx + 1);
+          const val = rest.length === 0 ? args[++i] : rest.startsWith("=") ? rest.slice(1) : rest;
+          if (val !== undefined) addTargetFlagValue(val);
+          continue;
+        }
+      }
+
+      if (hasFlagEq) {
+        if (isTargetFlagName(norm)) {
+          addTargetFlagValue(eqVal!);
+          continue;
+        }
+        addAnySchemeUrls(a);
+        continue;
+      }
+
+      if (isTargetFlagName(norm)) {
+        if (i + 1 < args.length) addTargetFlagValue(args[++i]!);
+        continue;
+      }
+
+      if (bin !== "curl" && bin !== "whatweb" && !LOCAL_NON_NET_BINS.has(bin) && a.startsWith("-u") && !a.startsWith("--") && a.length > 2) {
+        const rest = a.slice(2);
+        addTargetFlagValue(rest.startsWith("=") ? rest.slice(1) : rest, bin === "feroxbuster");
+        continue;
+      }
+      if (bin !== "curl" && bin !== "wget" && !LOCAL_NON_NET_BINS.has(bin) && a.startsWith("-h") && !a.startsWith("--") && a.length > 2) {
+        const rest = a.slice(2);
+        addTargetFlagValue(rest.startsWith("=") ? rest.slice(1) : rest, false);
+        continue;
+      }
+
+      addAnySchemeUrls(a);
+
+      if (consumesNonTargetValue(bin, a)) {
+        const next = args[i + 1];
+        if (next !== undefined && !next.startsWith("-") && !ANY_SCHEME_URL_TEST_RE.test(next)) {
+          i++;
+        }
+        continue;
+      }
+
+      continue;
+    }
+
+    if (bin === "dig" && a.startsWith("@") && a.length > 1) {
+      addTargetFlagValue(a.slice(1));
+      continue;
+    }
+
+    if (addAnySchemeUrls(a)) {
+      continue;
+    }
+    if (BARE_HOST_BINS.has(bin) && isShorthandIpv4Target(a)) {
+      denyEgressArg(`shorthand IPv4 target is not allowed: ${a}`);
+    }
+    const ipTargets = extractIpv4Targets(bin, a);
+    if (ipTargets) {
+      for (const t of ipTargets) out.add(t);
+      continue;
+    }
+    if (BARE_HOST_BINS.has(bin)) {
+      const bare = extractBareDomainTarget(a, STRICT_BARE_HOST_BINS.has(bin));
+      if (bare) out.add(bare);
+    }
+  }
+  return [...out];
+}
+
+function collectExecNetTargets(bin: string, args: string[], extraUrl?: string): string[] {
+  const out = new Set<string>();
+  if (extraUrl) out.add(extraUrl);
+  for (const t of extractNetTargetsFromArgs(bin, args)) {
+    out.add(t);
+  }
+  return [...out];
+}
+
+function parseValidPortStr(raw: string | undefined): string | null {
+  if (!raw || !/^\d{1,5}$/.test(raw)) return null;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 && n <= 65535 ? String(n) : null;
+}
+
+function normalizeExtractedHost(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const host = trimmed.startsWith("[") ? trimmed : trimmed.replace(/\.$/, "");
+  if (!host) return null;
+  if (isShorthandIpv4Target(host)) {
+    denyEgressArg(`shorthand IPv4 target is not allowed: ${trimmed}`);
+  }
+  if (!/^(\[[0-9a-fA-F:]+\]|[A-Za-z0-9._-]+)(?::\d{1,5})?$/.test(host)) return null;
+  return host;
+}
+
+const LDAPSEARCH_SHORT_VALUE_FLAGS = new Set([
+  "b", "s", "a", "l", "z", "f", "D", "w", "y", "O", "R", "U", "X", "Y", "o", "e", "E", "S", "T", "F", "d", "P",
+]);
+
+function extractLdapsearchTargets(args: string[]): string[] {
+  const out = new Set<string>();
+  const rawUris: string[] = [];
+  const rawHosts: string[] = [];
+  let port: string | null = null;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--") break;
+    if (a.startsWith("-") && !a.startsWith("--") && a.length > 1) {
+      let consumedTarget = false;
+      for (let j = 1; j < a.length; j++) {
+        const ch = a[j]!;
+        if (ch === "H") {
+          const rest = a.slice(j + 1);
+          const val = rest.length > 0 ? rest.replace(/^=/, "") : args[++i];
+          if (val) rawUris.push(val);
+          consumedTarget = true;
+          break;
+        }
+        if (ch === "h") {
+          const rest = a.slice(j + 1);
+          const val = rest.length > 0 ? rest.replace(/^=/, "") : args[++i];
+          if (val) rawHosts.push(val);
+          consumedTarget = true;
+          break;
+        }
+        if (ch === "p") {
+          const rest = a.slice(j + 1);
+          const val = rest.length > 0 ? rest.replace(/^=/, "") : args[++i];
+          port = parseValidPortStr(val);
+          consumedTarget = true;
+          break;
+        }
+        if (LDAPSEARCH_SHORT_VALUE_FLAGS.has(ch)) {
+          if (j + 1 === a.length && i + 1 < args.length) i++;
+          break;
+        }
+      }
+      if (!consumedTarget) {
+        for (const u of extractAnySchemeUrls(a)) out.add(u);
+      }
+      continue;
+    }
+    for (const u of extractAnySchemeUrls(a)) out.add(u);
+  }
+  for (const val of rawUris) {
+    for (const part of val.split(/[\s,]+/)) {
+      const t = part.trim();
+      if (!t) continue;
+      if (ANY_SCHEME_URL_START_RE.test(t)) {
+        if (isShorthandIpv4Url(t)) denyEgressArg(`shorthand IPv4 target is not allowed: ${t}`);
+        out.add(t);
+      } else {
+        const host = normalizeExtractedHost(t);
+        if (host) out.add(`ldap://${host}`);
+      }
+    }
+  }
+  for (const val of rawHosts) {
+    const host = normalizeExtractedHost(val);
+    if (!host) continue;
+    const hasPort = !host.endsWith("]") && /:\d{1,5}$/.test(host);
+    out.add(`ldap://${host}${!hasPort && port ? `:${port}` : ""}`);
+  }
+  return [...out];
+}
+
+const SMBCLIENT_VALUE_FLAGS = new Set([
+  "U", "W", "c", "d", "m", "O", "b", "T", "D", "A", "p", "l", "n", "t", "s", "M", "R",
+  "user", "workgroup", "command", "debuglevel", "max-protocol", "socket-options",
+  "send-buffer", "tar", "directory", "authentication-file", "port", "log-basename",
+  "name-resolve", "timeout", "configfile", "option", "message",
+]);
+
+function extractUncHost(raw: string): string | null {
+  const norm = raw.trim().replace(/\\/g, "/");
+  const m = norm.match(/^\/\/(\[[^\]]+\]|[^/\s]+)(?:\/.*)?$/);
+  if (!m) return null;
+  return normalizeExtractedHost(m[1]!);
+}
+
+function extractSmbclientTargets(args: string[]): string[] {
+  const out = new Set<string>();
+  const rawHosts: string[] = [];
+  let port: string | null = null;
+  let afterDoubleDash = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (!afterDoubleDash && a === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && a.startsWith("-") && a !== "-") {
+      if (a.startsWith("--")) {
+        const eqIdx = a.indexOf("=");
+        const hasEq = eqIdx > 0 && FLAG_EQ_PREFIX_RE.test(a.slice(0, eqIdx));
+        const flagName = hasEq ? a.slice(0, eqIdx) : a;
+        const eqVal = hasEq ? a.slice(eqIdx + 1) : undefined;
+        const norm = normalizeFlagName(flagName);
+        if (norm === "port") {
+          port = parseValidPortStr(hasEq ? eqVal : args[++i]);
+          continue;
+        }
+        if (norm === "list" || norm === "ip-address" || norm === "message") {
+          const val = hasEq ? eqVal : args[++i];
+          if (val) rawHosts.push(val);
+          continue;
+        }
+        for (const u of extractAnySchemeUrls(a)) out.add(u);
+        if (!hasEq && SMBCLIENT_VALUE_FLAGS.has(norm) && i + 1 < args.length) {
+          i++;
+        }
+        continue;
+      }
+      let consumedTarget = false;
+      for (let j = 1; j < a.length; j++) {
+        const ch = a[j]!;
+        if (ch === "L" || ch === "I" || ch === "M") {
+          const rest = a.slice(j + 1);
+          const val = rest.length > 0 ? rest.replace(/^=/, "") : args[++i];
+          if (val) rawHosts.push(val);
+          consumedTarget = true;
+          break;
+        }
+        if (ch === "p") {
+          const rest = a.slice(j + 1);
+          const val = rest.length > 0 ? rest.replace(/^=/, "") : args[++i];
+          port = parseValidPortStr(val);
+          consumedTarget = true;
+          break;
+        }
+        if (SMBCLIENT_VALUE_FLAGS.has(ch)) {
+          if (j + 1 === a.length && i + 1 < args.length) i++;
+          break;
+        }
+      }
+      if (!consumedTarget) {
+        for (const u of extractAnySchemeUrls(a)) out.add(u);
+      }
+      continue;
+    }
+    const urls = extractAnySchemeUrls(a);
+    if (urls.length > 0) {
+      for (const u of urls) out.add(u);
+      continue;
+    }
+    const unc = extractUncHost(a);
+    if (unc) rawHosts.push(unc);
+  }
+  for (const rawHost of rawHosts) {
+    const unc = extractUncHost(rawHost);
+    const host = unc ?? normalizeExtractedHost(rawHost.replace(/^[\\/]+/, "").split(/[\\/]/)[0] ?? "");
+    if (!host) continue;
+    const hasPort = !host.endsWith("]") && /:\d{1,5}$/.test(host);
+    out.add(`smb://${host}${!hasPort && port ? `:${port}` : ""}`);
+  }
+  return [...out];
+}
+
+function extractRpcclientTargets(args: string[]): string[] {
+  const out = new Set<string>();
+  let port: string | null = null;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--") break;
+    if ((a === "-p" || a === "--port") && i + 1 < args.length) {
+      port = parseValidPortStr(args[++i]);
+    } else if (a.startsWith("--port=")) {
+      port = parseValidPortStr(a.slice("--port=".length));
+    }
+  }
+  let afterDoubleDash = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (!afterDoubleDash && a === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && a.startsWith("-")) {
+      const eqIdx = a.indexOf("=");
+      const hasEq = eqIdx > 0 && FLAG_EQ_PREFIX_RE.test(a.slice(0, eqIdx));
+      const flagName = hasEq ? a.slice(0, eqIdx) : a;
+      const norm = normalizeFlagName(flagName);
+      for (const u of extractAnySchemeUrls(a)) out.add(u);
+      if (!hasEq && SMBCLIENT_VALUE_FLAGS.has(norm) && i + 1 < args.length) {
+        i++;
+      }
+      continue;
+    }
+    const urls = extractAnySchemeUrls(a);
+    if (urls.length > 0) {
+      for (const u of urls) out.add(u);
+      continue;
+    }
+    const binding = a.match(/^ncacn_[a-z0-9_]+:(\[[^\]]+\]|[^\[/\\\s]+)/i);
+    if (binding) {
+      const host = normalizeExtractedHost(binding[1]!);
+      if (host) out.add(`smb://${host}${port ? `:${port}` : ""}`);
+      continue;
+    }
+    const unc = extractUncHost(a);
+    const host = unc ?? normalizeExtractedHost(a.replace(/^[\\/]+/, "").split(/[\\/]/)[0] ?? "");
+    if (host) {
+      const hasPort = !host.endsWith("]") && /:\d{1,5}$/.test(host);
+      out.add(`smb://${host}${!hasPort && port ? `:${port}` : ""}`);
+    }
+  }
+  return [...out];
+}
+
+const SSH_VALUE_FLAGS = new Set([
+  "b", "B", "c", "D", "E", "e", "F", "I", "i", "J", "L", "l", "m", "O", "o", "p", "P", "Q", "R", "S", "W", "w",
+]);
+const SCP_VALUE_FLAGS = new Set(["c", "D", "F", "i", "J", "l", "o", "P", "S", "X"]);
+const SSH_DANGEROUS_OPTIONS = new Set([
+  "proxycommand",
+  "include",
+  "localcommand",
+  "permitlocalcommand",
+  "knownhostscommand",
+  "remotecommand",
+]);
+
+function stripOuterQuotes(raw: string): string {
+  const s = raw.trim();
+  if (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))) {
+    return s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function parseSshScpArgs(bin: "ssh" | "scp", args: string[], enforceAllow: boolean): string[] {
+  const directUrls = new Set<string>();
+  const hostSpecs: Array<{ raw: string; explicitPort?: string | null }> = [];
+  const boolFlags = bin === "ssh" ? SSH_BOOL_SHORT_FLAGS : SCP_BOOL_SHORT_FLAGS;
+  const valueFlags = bin === "ssh" ? SSH_VALUE_FLAGS : SCP_VALUE_FLAGS;
+  const portFlag = bin === "ssh" ? "p" : "P";
+  let port: string | null = null;
+
+  const addJumpHosts = (raw: string): void => {
+    for (const part of raw.split(",")) {
+      const t = part.trim();
+      if (!t || t.toLowerCase() === "none") continue;
+      if (ANY_SCHEME_URL_START_RE.test(t)) {
+        if (isShorthandIpv4Url(t)) denyEgressArg(`shorthand IPv4 target is not allowed: ${t}`);
+        directUrls.add(t);
+      } else {
+        hostSpecs.push({ raw: t, explicitPort: null });
+      }
+    }
+  };
+
+  const handleOption = (opt: string): void => {
+    const trimmed = opt.trim();
+    if (!trimmed) return;
+    const om = trimmed.match(/^([A-Za-z][A-Za-z0-9_-]*)\s*(?:=\s*|\s+)(.*)$/);
+    if (!om) {
+      if (enforceAllow && SSH_DANGEROUS_OPTIONS.has(trimmed.toLowerCase())) {
+        denyEgressArg(`${bin} option -o ${trimmed} is not allowed under egress allowlist`);
+      }
+      return;
+    }
+    const key = om[1]!.toLowerCase();
+    const rawVal = stripOuterQuotes(om[2]!);
+    if (SSH_DANGEROUS_OPTIONS.has(key)) {
+      if (enforceAllow) {
+        denyEgressArg(`${bin} option -o ${om[1]} is not allowed under egress allowlist`);
+      }
+      return;
+    }
+    if (key === "proxyjump" && rawVal) {
+      addJumpHosts(rawVal);
+    } else if (key === "hostname" && rawVal) {
+      hostSpecs.push({ raw: rawVal });
+    } else if (key === "port" && rawVal) {
+      const p = parseValidPortStr(rawVal);
+      if (p) port = p;
+    }
+  };
+
+  let afterDoubleDash = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (!afterDoubleDash && a === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && a.startsWith("-") && a !== "-") {
+      if (a.startsWith("--")) continue;
+      for (let j = 1; j < a.length; j++) {
+        const ch = a[j]!;
+        if (valueFlags.has(ch)) {
+          const rest = a.slice(j + 1);
+          const val = rest.length > 0 ? rest : args[++i];
+          if (ch === "F") {
+            if (enforceAllow) {
+              denyEgressArg(`${bin} config file flag ${a} is not allowed under egress allowlist`);
+            }
+          } else if (ch === portFlag) {
+            port = parseValidPortStr(val?.replace(/^=/, ""));
+          } else if (ch === "J") {
+            if (val !== undefined) {
+              addJumpHosts(val);
+            } else if (enforceAllow) {
+              denyEgressArg(`${bin} missing jump host for -J`);
+            }
+          } else if (ch === "o") {
+            if (val !== undefined) {
+              handleOption(val);
+            } else if (enforceAllow) {
+              denyEgressArg(`${bin} missing value for -o`);
+            }
+          }
+          break;
+        }
+        if (boolFlags.has(ch)) continue;
+      }
+      continue;
+    }
+    if (ANY_SCHEME_URL_START_RE.test(a)) {
+      if (isShorthandIpv4Url(a)) denyEgressArg(`shorthand IPv4 target is not allowed: ${a}`);
+      if (/^(?:scp|sftp):\/\//i.test(a)) {
+        directUrls.add(`ssh://${a.slice(a.indexOf("://") + 3)}`);
+      } else {
+        directUrls.add(a);
+      }
+      if (bin === "ssh") break;
+      continue;
+    }
+    if (bin === "ssh") {
+      hostSpecs.push({ raw: a });
+      break;
+    }
+    // scp: extract [user@]host:path (ignoring local paths and Windows drive letters)
+    if (!isLocalPathLike(a) && !/^[A-Za-z]:[\\/]/.test(a)) {
+      if (a.includes(":")) {
+        const beforeSlash = a.split("/")[0] ?? a;
+        if ((beforeSlash.match(/:/g)?.length ?? 0) > 1 && !beforeSlash.includes("[")) {
+          if (enforceAllow) {
+            denyEgressArg(`scp unparseable host token is not allowed under egress allowlist: ${a}`);
+          }
+          continue;
+        }
+        const m = a.match(/^(?:[^@:/\s]+@)?(\[[^\]]+\]|[^:/\s]+):(.*)$/);
+        if (m) {
+          hostSpecs.push({ raw: m[1]! });
+        } else if (enforceAllow) {
+          denyEgressArg(`scp unparseable remote target is not allowed under egress allowlist: ${a}`);
+        }
+      }
+    }
+  }
+
+  const out = new Set<string>(directUrls);
+  for (const entry of hostSpecs) {
+    const stripped = entry.raw.includes("@") ? entry.raw.slice(entry.raw.lastIndexOf("@") + 1) : entry.raw;
+    const host = normalizeExtractedHost(stripped);
+    if (!host) {
+      if (enforceAllow) {
+        denyEgressArg(`${bin} unparseable host token is not allowed under egress allowlist: ${entry.raw}`);
+      }
+      continue;
+    }
+    const hasPort = !host.endsWith("]") && /:\d{1,5}$/.test(host);
+    const usePort = entry.explicitPort !== undefined ? entry.explicitPort : port;
+    out.add(`ssh://${host}${!hasPort && usePort ? `:${usePort}` : ""}`);
+  }
+  return [...out];
+}
+
+function extractSshScpTargets(bin: "ssh" | "scp", args: string[]): string[] {
+  return parseSshScpArgs(bin, args, false);
+}
+
+const NETEXEC_PROTOCOL_DEFAULTS: Record<string, { scheme: "smb" | "ldap" | "ssh" | "tcp"; port?: number }> = {
+  smb: { scheme: "smb" },
+  ldap: { scheme: "ldap" },
+  ssh: { scheme: "ssh" },
+  winrm: { scheme: "tcp", port: 5985 },
+  mssql: { scheme: "tcp", port: 1433 },
+  rdp: { scheme: "tcp", port: 3389 },
+  ftp: { scheme: "tcp", port: 21 },
+  wmi: { scheme: "tcp", port: 135 },
+  vnc: { scheme: "tcp", port: 5900 },
+  nfs: { scheme: "tcp", port: 2049 },
+};
+const NETEXEC_ONE_VAL_FLAGS = new Set([
+  "u", "p", "H", "d", "M", "o", "x", "X", "t", "port", "timeout", "jitter",
+  "share", "aesKey", "log", "exec-method", "smb-timeout", "dns-server",
+  "kdcHost", "id", "server", "server-host", "server-port", "obfs",
+  "ntds", "dpapi", "domain", "username", "password", "hash",
+]);
+const NETEXEC_TWO_VAL_FLAGS = new Set(["get-file", "put-file"]);
+
+function parseNetexecArgs(args: string[]): { protocol: string | null; targets: string[]; fileTargets: string[] } {
+  const targets = new Set<string>();
+  const fileTargets: string[] = [];
+  let port: string | null = null;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--") break;
+    if (a === "--port" && i + 1 < args.length) {
+      port = parseValidPortStr(args[++i]);
+    } else if (a.startsWith("--port=")) {
+      port = parseValidPortStr(a.slice("--port=".length));
+    }
+  }
+  let protocol: string | null = null;
+  const positionalTargets: string[] = [];
+  let afterDoubleDash = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (!afterDoubleDash && a === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && a.startsWith("-")) {
+      const eqIdx = a.indexOf("=");
+      const hasEq = eqIdx > 0 && FLAG_EQ_PREFIX_RE.test(a.slice(0, eqIdx));
+      const flagName = hasEq ? a.slice(0, eqIdx) : a;
+      const eqVal = hasEq ? a.slice(eqIdx + 1) : undefined;
+      const norm = normalizeFlagName(flagName);
+      if (norm === "kdcHost") {
+        const val = hasEq ? eqVal : args[++i];
+        const host = val ? normalizeExtractedHost(val) : null;
+        if (host) targets.add(`tcp://${host}:88`);
+        continue;
+      }
+      if (norm === "dns-server") {
+        const val = hasEq ? eqVal : args[++i];
+        const host = val ? normalizeExtractedHost(val) : null;
+        if (host) targets.add(`tcp://${host}:53`);
+        continue;
+      }
+      if (!hasEq && NETEXEC_TWO_VAL_FLAGS.has(norm)) {
+        if (i + 1 < args.length && !args[i + 1]!.startsWith("-")) i++;
+        if (i + 1 < args.length && !args[i + 1]!.startsWith("-")) i++;
+        continue;
+      }
+      if (!hasEq && NETEXEC_ONE_VAL_FLAGS.has(norm) && i + 1 < args.length && !args[i + 1]!.startsWith("-")) {
+        i++;
+      }
+      continue;
+    }
+    if (!protocol) {
+      protocol = a.toLowerCase();
+      continue;
+    }
+    positionalTargets.push(a);
+  }
+  const protoInfo = (protocol && NETEXEC_PROTOCOL_DEFAULTS[protocol]) || { scheme: "tcp" as const, port: 445 };
+  const formatTarget = (host: string): string => {
+    if (protoInfo.scheme === "smb") return `smb://${host}${port ? `:${port}` : ""}`;
+    if (protoInfo.scheme === "ldap") {
+      if (port === "636") return `ldaps://${host}:636`;
+      return `ldap://${host}${port ? `:${port}` : ""}`;
+    }
+    if (protoInfo.scheme === "ssh") return `ssh://${host}${port ? `:${port}` : ""}`;
+    return `tcp://${host}:${port ?? protoInfo.port ?? 445}`;
+  };
+  for (const raw of positionalTargets) {
+    const cidr = ipv4CidrBounds(raw);
+    if (cidr) {
+      targets.add(formatTarget(cidr[0]));
+      if (cidr[1] !== cidr[0]) targets.add(formatTarget(cidr[1]));
+      continue;
+    }
+    const range = ipv4RangeBounds(raw);
+    if (range) {
+      targets.add(formatTarget(range[0]));
+      if (range[1] !== range[0]) targets.add(formatTarget(range[1]));
+      continue;
+    }
+    if (isLocalPathLike(raw) || hasLocalFileExtension(raw) || raw.includes("/") || raw.includes("\\")) {
+      fileTargets.push(raw);
+      continue;
+    }
+    if (ANY_SCHEME_URL_START_RE.test(raw)) {
+      if (isShorthandIpv4Url(raw)) denyEgressArg(`shorthand IPv4 target is not allowed: ${raw}`);
+      targets.add(raw);
+      continue;
+    }
+    const host = normalizeExtractedHost(raw);
+    if (host) {
+      targets.add(formatTarget(host));
+    } else {
+      fileTargets.push(raw);
+    }
+  }
+  return { protocol, targets: [...targets], fileTargets };
+}
+
+const GIT_GLOBAL_VALUE_FLAGS = new Set(["C", "c", "git-dir", "work-tree", "namespace", "config-env"]);
+const GIT_NETWORK_SUBCMDS = new Set(["clone", "fetch", "pull", "push", "ls-remote", "submodule"]);
+const GIT_NET_VALUE_FLAGS = new Set([
+  "b", "branch", "o", "origin", "depth", "reference", "filter", "upload-pack", "u",
+  "receive-pack", "config", "c", "jobs", "j", "refmap", "recurse-submodules", "remote",
+]);
+
+function isDangerousGitConfigKey(key: string): boolean {
+  const k = key.trim().toLowerCase();
+  return (
+    k === "core.sshcommand" ||
+    k === "core.gitproxy" ||
+    k.startsWith("url.") ||
+    k.startsWith("protocol.") ||
+    k.startsWith("credential.") ||
+    k.startsWith("uploadpack.") ||
+    k.startsWith("receivepack.") ||
+    k.startsWith("remote.")
+  );
+}
+
+function inspectGitConfigEntry(kv: string, enforceAllow: boolean, out: Set<string>): void {
+  const trimmed = kv.trim();
+  if (!trimmed) return;
+  const eq = trimmed.indexOf("=");
+  const key = (eq >= 0 ? trimmed.slice(0, eq) : trimmed).trim().toLowerCase();
+  if (enforceAllow && isDangerousGitConfigKey(key)) {
+    denyEgressArg(`git config override ${key} is not allowed under egress allowlist`);
+  }
+  const pm = trimmed.match(/^((?:https?|all)(?:\..+)?\.proxy)\s*=\s*(.+)$/i);
+  if (pm) {
+    out.add(parseProxyTarget(pm[2], "-c"));
+  }
+  for (const u of extractAnySchemeUrls(trimmed)) {
+    if (isShorthandIpv4Url(u)) denyEgressArg(`shorthand IPv4 target is not allowed: ${u}`);
+    out.add(u);
+  }
+}
+
+function addGitRemoteSpec(raw: string, out: Set<string>): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (ANY_SCHEME_URL_START_RE.test(trimmed)) {
+    if (isShorthandIpv4Url(trimmed)) denyEgressArg(`shorthand IPv4 target is not allowed: ${trimmed}`);
+    out.add(trimmed);
+    return true;
+  }
+  if (!isLocalPathLike(trimmed) && !/^[A-Za-z]:[\\/]/.test(trimmed)) {
+    const m = trimmed.match(/^(?:[^@:/\s]+@)?(\[[^\]]+\]|[A-Za-z0-9._-]+):(.+)$/);
+    if (m) {
+      const host = normalizeExtractedHost(m[1]!);
+      if (host) {
+        out.add(`ssh://${host}`);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function parseGitArgs(args: string[], enforceAllow = false): { isNetworkSubcmd: boolean; targets: string[] } {
+  const out = new Set<string>();
+  let subcmd: string | null = null;
+  let subcmdIdx = -1;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--") break;
+    if (a.startsWith("-")) {
+      const eqIdx = a.indexOf("=");
+      const hasEq = eqIdx > 0 && FLAG_EQ_PREFIX_RE.test(a.slice(0, eqIdx));
+      const flagName = hasEq ? a.slice(0, eqIdx) : a;
+      const eqVal = hasEq ? a.slice(eqIdx + 1) : undefined;
+      const norm = normalizeFlagName(flagName);
+      if (a === "-c") {
+        const kv = args[++i];
+        if (kv) inspectGitConfigEntry(kv, enforceAllow, out);
+        continue;
+      }
+      if (a.startsWith("-c") && !a.startsWith("--") && a.length > 2) {
+        const rest = a.slice(2);
+        inspectGitConfigEntry(rest.startsWith("=") ? rest.slice(1) : rest, enforceAllow, out);
+        continue;
+      }
+      if (norm === "config") {
+        const kv = hasEq ? eqVal : args[++i];
+        if (kv) inspectGitConfigEntry(kv, enforceAllow, out);
+        continue;
+      }
+      if (norm === "config-env") {
+        const kv = hasEq ? eqVal : args[++i];
+        if (kv && enforceAllow) {
+          const eq = kv.indexOf("=");
+          const key = (eq >= 0 ? kv.slice(0, eq) : kv).trim();
+          if (isDangerousGitConfigKey(key)) {
+            denyEgressArg(`git config override ${key} is not allowed under egress allowlist`);
+          }
+        }
+        continue;
+      }
+      if (a.startsWith("-C") && !a.startsWith("--") && a.length > 2) {
+        continue;
+      }
+      if (!hasEq && GIT_GLOBAL_VALUE_FLAGS.has(norm) && i + 1 < args.length) {
+        i++;
+      }
+      continue;
+    }
+    subcmd = a.toLowerCase();
+    subcmdIdx = i;
+    break;
+  }
+
+  let isNetworkSubcmd = subcmd !== null && GIT_NETWORK_SUBCMDS.has(subcmd);
+  let remoteAction: string | null = null;
+
+  if (subcmdIdx >= 0) {
+    let afterDoubleDash = false;
+    for (let i = subcmdIdx + 1; i < args.length; i++) {
+      const a = args[i]!;
+      if (!afterDoubleDash && a === "--") {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (!afterDoubleDash && a.startsWith("-")) {
+        const eqIdx = a.indexOf("=");
+        const hasEq = eqIdx > 0 && FLAG_EQ_PREFIX_RE.test(a.slice(0, eqIdx));
+        const flagName = hasEq ? a.slice(0, eqIdx) : a;
+        const eqVal = hasEq ? a.slice(eqIdx + 1) : undefined;
+        const norm = normalizeFlagName(flagName);
+        if (a === "-c") {
+          const kv = args[++i];
+          if (kv) inspectGitConfigEntry(kv, enforceAllow, out);
+          continue;
+        }
+        if (a.startsWith("-c") && !a.startsWith("--") && a.length > 2) {
+          const rest = a.slice(2);
+          inspectGitConfigEntry(rest.startsWith("=") ? rest.slice(1) : rest, enforceAllow, out);
+          continue;
+        }
+        if (norm === "config") {
+          const kv = hasEq ? eqVal : args[++i];
+          if (kv) inspectGitConfigEntry(kv, enforceAllow, out);
+          continue;
+        }
+        if (subcmd === "archive" && norm === "remote") {
+          isNetworkSubcmd = true;
+          const val = hasEq ? eqVal : args[++i];
+          if (val) {
+            const added = addGitRemoteSpec(val, out);
+            if (!added && enforceAllow) {
+              denyEgressArg(`git archive --remote requires an explicit in-scope URL under egress allowlist: ${val}`);
+            }
+          } else if (enforceAllow) {
+            denyEgressArg("git archive --remote requires an explicit in-scope URL under egress allowlist");
+          }
+          continue;
+        }
+        if (!hasEq && GIT_NET_VALUE_FLAGS.has(norm) && i + 1 < args.length) {
+          i++;
+        }
+        continue;
+      }
+      if (subcmd === "remote" && !remoteAction) {
+        remoteAction = a.toLowerCase();
+        if (remoteAction === "update" || remoteAction === "add" || remoteAction === "set-url") {
+          isNetworkSubcmd = true;
+        }
+        continue;
+      }
+      if (isNetworkSubcmd) {
+        addGitRemoteSpec(a, out);
+      }
+    }
+  }
+
+  for (const a of args) {
+    for (const u of extractAnySchemeUrls(a)) {
+      if (isShorthandIpv4Url(u)) denyEgressArg(`shorthand IPv4 target is not allowed: ${u}`);
+      out.add(u);
+    }
+  }
+  return { isNetworkSubcmd, targets: [...out] };
+}
+
+function extractInteractshTargets(args: string[]): string[] {
+  const out = new Set<string>();
+  const addServers = (val: string): void => {
+    for (const part of val.split(",")) {
+      const t = part.trim();
+      if (!t) continue;
+      if (ANY_SCHEME_URL_START_RE.test(t)) {
+        if (isShorthandIpv4Url(t)) denyEgressArg(`shorthand IPv4 target is not allowed: ${t}`);
+        out.add(t);
+      } else {
+        const host = normalizeExtractedHost(t);
+        if (host) out.add(`https://${host}`);
+      }
+    }
+  };
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--") break;
+    if (a.startsWith("-")) {
+      const eqIdx = a.indexOf("=");
+      const hasEq = eqIdx > 0 && FLAG_EQ_PREFIX_RE.test(a.slice(0, eqIdx));
+      const flagName = hasEq ? a.slice(0, eqIdx) : a;
+      const eqVal = hasEq ? a.slice(eqIdx + 1) : undefined;
+      const norm = normalizeFlagName(flagName);
+      if (norm === "s" || norm === "server") {
+        const val = hasEq ? eqVal : args[++i];
+        if (val) addServers(val);
+        continue;
+      }
+    }
+    for (const u of extractAnySchemeUrls(a)) out.add(u);
+  }
+  return [...out];
 }
 
 /** nc/ncat/socat take raw host+port args; pair them so the port is egress-checked. */
 const TCP_CLIENT_BINS = new Set(["nc", "ncat", "socat"]);
+const NC_VALUE_FLAGS = new Set([
+  "w", "p", "P", "s", "i", "q", "T", "I", "O", "X", "e", "c", "o", "m",
+  "wait", "source-port", "source", "proxy-type", "proxy-auth", "exec", "sh-exec", "output", "idle-timeout",
+]);
+const SOCAT_ALLOWED_CONNECT_RE =
+  /^(?:TCP(?:4|6)?(?:-CONNECT)?|OPENSSL(?:-CONNECT)?|SSL):(\[[^\]]+\]|[A-Za-z0-9._-]+):(\d{1,5})$/i;
+const SOCAT_STDIO_RE = /^(?:STDIO|STDIN|STDOUT|STDERR)$/i;
+const SOCAT_FILE_RE = /^(?:OPEN|CREATE|GOPEN):(.+)$/i;
+const SOCAT_NUM_VALUE_FLAGS = new Set(["-b", "-t", "-T"]);
 
-function tcpDestFromArgs(bin: string, args: string[]): string | null {
-  if (bin === "socat") {
+function isAllowedSocatWorkspaceFile(rawPath: string): boolean {
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes("\0")) return false;
+  if (!trimmed.startsWith("/workspace/")) return false;
+  const norm = posix.normalize(trimmed);
+  return norm.startsWith("/workspace/") && norm.length > "/workspace/".length;
+}
+
+function tcpDestsFromArgs(bin: string, args: string[], enforceAllow: boolean): string[] {
+  const out = new Set<string>();
     for (const a of args) {
-      const m = a.match(/^TCP[46]?:([A-Za-z0-9.-]+):(\d{1,5})$/);
-      if (m) return `tcp://${m[1]}:${m[2]}`;
+    for (const u of extractAnySchemeUrls(a)) out.add(u);
+  }
+  if (bin === "socat") {
+    let afterDoubleDash = false;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i]!;
+      if (!afterDoubleDash && a === "--") {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (!afterDoubleDash && a !== "-" && a.startsWith("-")) {
+        if (SOCAT_NUM_VALUE_FLAGS.has(a) && i + 1 < args.length && /^\d+(?:\.\d+)?$/.test(args[i + 1]!)) {
+          i++;
+        }
+        continue;
+      }
+      const segments = a.split("!!");
+      for (const seg of segments) {
+        const trimmedSeg = seg.trim();
+        if (!trimmedSeg) {
+          if (enforceAllow) {
+            denyEgressArg(`socat empty address segment is not allowed under egress allowlist: ${a}`);
+          }
+          continue;
+        }
+        const base = trimmedSeg.split(",")[0] ?? trimmedSeg;
+        if (base === "-" || SOCAT_STDIO_RE.test(base)) {
+          continue;
+        }
+        const fm = base.match(SOCAT_FILE_RE);
+        if (fm && isAllowedSocatWorkspaceFile(fm[1]!)) {
+          continue;
+        }
+        const m = base.match(SOCAT_ALLOWED_CONNECT_RE);
+        if (m) {
+          const host = normalizeExtractedHost(m[1]!);
+          const port = parseValidPortStr(m[2]);
+          if (host && port) {
+            out.add(`tcp://${host}:${port}`);
+            continue;
+          }
+        }
+        if (enforceAllow) {
+          denyEgressArg(`socat address spec is not allowed under egress allowlist: ${a}`);
+        }
+      }
     }
-    return null;
+    return [...out];
   }
   let host: string | null = null;
   let port: string | null = null;
-  for (const a of args) {
-    if (a.startsWith("-")) continue;
-    if (/^\d{1,5}$/.test(a)) {
-      if (!port) port = a;
+  let afterDoubleDash = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (!afterDoubleDash && a === "--") {
+      afterDoubleDash = true;
       continue;
     }
-    if (!host && /^[A-Za-z0-9.-]+$/.test(a)) host = a;
+    if (!afterDoubleDash && a.startsWith("-") && a !== "-") {
+      if (a.startsWith("--")) {
+        const eqIdx = a.indexOf("=");
+        const hasEq = eqIdx > 0 && FLAG_EQ_PREFIX_RE.test(a.slice(0, eqIdx));
+        const flagName = hasEq ? a.slice(0, eqIdx) : a;
+        const eqVal = hasEq ? a.slice(eqIdx + 1) : undefined;
+        const norm = normalizeFlagName(flagName);
+        if (norm === "proxy") {
+          const val = hasEq ? eqVal : args[++i];
+          out.add(parseProxyTarget(val, flagName));
+          continue;
+        }
+        if (!hasEq && NC_VALUE_FLAGS.has(norm) && i + 1 < args.length) {
+          i++;
+        }
+        continue;
+      }
+      for (let j = 1; j < a.length; j++) {
+        const ch = a[j]!;
+        if (ch === "x") {
+          const rest = a.slice(j + 1);
+          const val = rest.length > 0 ? (rest.startsWith("=") ? rest.slice(1) : rest) : args[++i];
+          out.add(parseProxyTarget(val, "-x"));
+          break;
+        }
+        if (NC_VALUE_FLAGS.has(ch)) {
+          if (j + 1 === a.length && i + 1 < args.length) {
+            i++;
+          }
+          break;
+        }
+        if (NC_BOOL_SHORT_FLAGS.has(ch)) continue;
+      }
+      continue;
+    }
+    if (/^\d{1,5}$/.test(a)) {
+      if (!port) port = parseValidPortStr(a);
+      continue;
+    }
+    if (!host) {
+      const h = normalizeExtractedHost(a);
+      if (h) host = h;
+    }
   }
-  return host && port ? `tcp://${host}:${port}` : null;
+  if (host && port) out.add(`tcp://${host}:${port}`);
+  return [...out];
 }
 
-function shQuote(s: string): string {
-  return `'${s.replace(/'/g, `'\\''`)}'`;
+function assertMitmdumpOfflineArgs(args: string[]): void {
+  if (isPureHelpOrVersionArgs(args)) return;
+  let hasNoServer = false;
+  let hasRfile = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--") break;
+    if (!a.startsWith("-") || a === "-") continue;
+    if (a.startsWith("--")) {
+      const eqIdx = a.indexOf("=");
+      const hasEq = eqIdx > 0 && FLAG_EQ_PREFIX_RE.test(a.slice(0, eqIdx));
+      const flagName = hasEq ? a.slice(0, eqIdx) : a;
+      const eqVal = hasEq ? a.slice(eqIdx + 1) : undefined;
+      const norm = normalizeFlagName(flagName);
+      if (
+        norm === "client-replay" ||
+        norm === "server-replay" ||
+        norm === "mode" ||
+        norm === "listen-port" ||
+        norm === "listen-host"
+      ) {
+        denyEgressArg(`mitmdump flag ${flagName} is not allowed under egress allowlist (offline -n -r mode only)`);
+      }
+      if (norm === "set") {
+        const val = (hasEq ? eqVal : args[++i]) ?? "";
+        if (/^(?:mode|listen_port|listen_host|client_replay|server_replay|server|upstream_cert)\s*=/i.test(val.trim())) {
+          denyEgressArg(`mitmdump --set ${val} is not allowed under egress allowlist (offline -n -r mode only)`);
+        }
+        continue;
+      }
+      if (norm === "no-server") {
+        hasNoServer = true;
+        continue;
+      }
+      if (norm === "rfile") {
+        const val = hasEq ? eqVal : args[++i];
+        if (val && val.trim()) hasRfile = true;
+        continue;
+      }
+      continue;
+    }
+    for (let j = 1; j < a.length; j++) {
+      const ch = a[j]!;
+      if (ch === "C" || ch === "S" || ch === "m" || ch === "p") {
+        denyEgressArg(`mitmdump flag -${ch} is not allowed under egress allowlist (offline -n -r mode only)`);
+      }
+      if (ch === "n") {
+        hasNoServer = true;
+        continue;
+      }
+      if (ch === "r") {
+        const rest = a.slice(j + 1);
+        const val = rest.length > 0 ? rest.replace(/^=/, "") : args[++i];
+        if (val && val.trim()) hasRfile = true;
+        break;
+      }
+      if (ch === "w" || ch === "s") {
+        if (j + 1 === a.length && i + 1 < args.length) i++;
+        break;
+      }
+    }
+  }
+  if (!hasNoServer || !hasRfile) {
+    denyEgressArg("mitmdump is restricted to offline dump reading (-n -r <file>) under egress allowlist");
+  }
+}
+
+function assertRequiredNetTargets(bin: string, args: string[], targets: string[], extraUrl?: string): void {
+  if (isPureHelpOrVersionArgs(args)) return;
+  if (bin === "socat") {
+    tcpDestsFromArgs("socat", args, true);
+    return;
+  }
+  if (bin === "mitmdump") {
+    assertMitmdumpOfflineArgs(args);
+    return;
+  }
+  if (bin === "ssh" || bin === "scp") {
+    parseSshScpArgs(bin, args, true);
+    if (targets.length === 0) {
+      denyEgressArg(`${bin} requires an explicit in-scope target`);
+    }
+    return;
+  }
+  if ((bin === "curl" || bin === "wget") && !extraUrl && targets.length === 0) {
+    denyEgressArg(`${bin} requires an explicit in-scope target`);
+  }
+  if ((bin === "nc" || bin === "ncat") && targets.length === 0) {
+    denyEgressArg(`${bin} requires an explicit in-scope host and port`);
+  }
+  if (bin === "interactsh-client" && targets.length === 0) {
+    denyEgressArg("interactsh-client requires an explicit in-scope -server under egress allowlist");
+  }
+  if (bin === "git") {
+    const parsed = parseGitArgs(args, true);
+    if (parsed.isNetworkSubcmd && targets.length === 0) {
+      denyEgressArg("git network subcommand requires an explicit in-scope URL under egress allowlist");
+    }
+    return;
+  }
+  if (bin === "netexec") {
+    const isSubcmdHelp = args.length <= 2 && args.some((a) => a === "--help" || a === "-h");
+    if (!isSubcmdHelp && targets.length === 0) {
+      denyEgressArg("netexec requires an explicit in-scope target");
+    }
+  }
+  if (
+    (bin === "ldapsearch" ||
+      bin === "smbclient" ||
+      bin === "rpcclient" ||
+      bin === "feroxbuster" ||
+      bin === "subfinder") &&
+    targets.length === 0
+  ) {
+    denyEgressArg(`${bin} requires an explicit in-scope target`);
+  }
+}
+
+export function shQuote(s: string): string {
+  return `'${s.replace(/\0/g, "").replace(/'/g, `'\\''`)}'`;
+}
+
+function resolveWorkspaceWriteTarget(
+  opts: KaliStartOpts,
+  rawPath: string,
+): { hostDest: string; containerPath: string } {
+  let rel = workspaceRelPath(rawPath).replace(/\\/g, "/").replace(/^\/+/, "");
+  const containerRoot = containerRootOf(opts).replace(/\/+$/, "");
+  if (containerRoot.startsWith("/workspace/")) {
+    const subPrefix = `${containerRoot.slice("/workspace/".length)}/`;
+    if (rel.startsWith(subPrefix) && rel.slice(subPrefix.length).length > 0) {
+      rel = rel.slice(subPrefix.length);
+    }
+  }
+  if (opts.runId) {
+    const runPrefix = `runs/${opts.runId}/`;
+    if (rel.startsWith(runPrefix) && rel.slice(runPrefix.length).length > 0) {
+      rel = rel.slice(runPrefix.length);
+    }
+  }
+  if (!rel || rel.replace(/\/+$/, "") === "shared") {
+    throw new DomainError("kali_argv", "workspace write path must name a file", "invalid_input");
+  }
+  if (rel.startsWith("shared/")) {
+    return {
+      hostDest: join(opts.workspaceHost, rel),
+      containerPath: `${containerRoot}/${rel}`,
+    };
+  }
+  const baseDir = runDirHost(opts) ?? opts.workspaceHost;
+  return {
+    hostDest: join(baseDir, rel),
+    containerPath: `${runRootOf(opts)}/${rel}`,
+  };
 }
 
 function parseLabels(stdout: string): Record<string, string> {
@@ -2135,6 +4726,22 @@ function watchdogKillAfterSec(capSec: number): number {
 function delay(ms: number): Promise<void> {
   if (ms <= 0) return Promise.resolve();
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function delayAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function isMissingDockerObject(stderr: string): boolean {

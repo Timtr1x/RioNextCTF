@@ -12,22 +12,90 @@ export const DURABILITY_NOTES = {
 
 export const LATEST_SCHEMA_VERSION = 7;
 
+export interface StoreOptions {
+  readOnly?: boolean;
+}
+
 export class Store {
   readonly db: DatabaseSync;
   readonly path: string;
+  readonly readOnly: boolean;
   private txDepth = 0;
 
-  constructor(path: string) {
+  constructor(path: string, options?: StoreOptions) {
+    this.readOnly = Boolean(options?.readOnly);
+    this.path = path;
+    if (this.readOnly) {
+      this.db = new DatabaseSync(path, { enableForeignKeyConstraints: true, readOnly: true });
+      this.db.exec("PRAGMA busy_timeout = 5000;");
+      return;
+    }
     if (path !== ":memory:") {
       mkdirSync(dirname(path), { recursive: true });
     }
-    this.path = path;
     this.db = new DatabaseSync(path, { enableForeignKeyConstraints: true });
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA synchronous = NORMAL;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.migrate();
+    this.ensureMemoryFts();
+  }
+
+  private ensureMemoryFts(): void {
+    this.db.exec(
+      "CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(campaign_id UNINDEXED, entity_kind UNINDEXED, entity_id UNINDEXED, run_id UNINDEXED, title, content);",
+    );
+    const hasAny = this.db.prepare("SELECT 1 FROM memory_fts LIMIT 1").get();
+    if (hasAny) return;
+    const hasSource =
+      this.db.prepare("SELECT 1 FROM observations LIMIT 1").get() ||
+      this.db.prepare("SELECT 1 FROM facts LIMIT 1").get() ||
+      this.db.prepare("SELECT 1 FROM findings LIMIT 1").get();
+    if (!hasSource) return;
+    this.transaction(() => {
+      if (this.db.prepare("SELECT 1 FROM memory_fts LIMIT 1").get()) return;
+      const insert = this.db.prepare(
+        "INSERT INTO memory_fts(campaign_id, entity_kind, entity_id, run_id, title, content) VALUES (?, ?, ?, ?, ?, ?)",
+      );
+      const obsRows = this.db
+        .prepare("SELECT id, campaign_id, source_run_id, subject, body_json FROM observations")
+        .all() as { id: string; campaign_id: string; source_run_id: string | null; subject: string; body_json: string }[];
+      for (const r of obsRows) {
+        const kind = r.subject.startsWith("tool_raw:") ? "tool_trace" : "observation";
+        let content = r.body_json ?? "";
+        try {
+          const parsed = JSON.parse(content) as unknown;
+          if (typeof parsed === "string") content = parsed;
+          else content = content.replace(/\\[nrt]/g, " ");
+        } catch {
+          content = content.replace(/\\[nrt]/g, " ");
+        }
+        insert.run(r.campaign_id, kind, r.id, r.source_run_id ?? "", r.subject, content);
+      }
+      const factRows = this.db
+        .prepare("SELECT id, campaign_id, source_run_id, fact_key, proposition FROM facts")
+        .all() as { id: string; campaign_id: string; source_run_id: string | null; fact_key: string | null; proposition: string }[];
+      for (const r of factRows) {
+        insert.run(r.campaign_id, "fact", r.id, r.source_run_id ?? "", r.fact_key ?? "", r.proposition ?? "");
+      }
+      const findingRows = this.db
+        .prepare("SELECT id, campaign_id, source_run_id, dedup_key, claim, impact, scope_json, conditions_json FROM findings")
+        .all() as {
+        id: string;
+        campaign_id: string;
+        source_run_id: string | null;
+        dedup_key: string;
+        claim: string;
+        impact: string | null;
+        scope_json: string | null;
+        conditions_json: string | null;
+      }[];
+      for (const r of findingRows) {
+        const content = `${r.claim} ${r.impact ?? ""} ${r.scope_json ?? "{}"} ${r.conditions_json ?? "{}"}`;
+        insert.run(r.campaign_id, "finding", r.id, r.source_run_id ?? "", r.dedup_key ?? "", content);
+      }
+    });
   }
 
   migrate(): void {

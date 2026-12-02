@@ -27,16 +27,45 @@ export const KALI_WRITE_PARAMETERS = Type.Object({
 });
 
 export const PLAYWRIGHT_DESCRIPTION =
-  "Operate the persistent Playwright Chromium in the Kali container (goto/snapshot/click/type/press/screenshot/content/wait/back/status). Use snapshot refs for click/type.";
+  "Operate the persistent Playwright Chromium in the Kali container (goto/snapshot/click/type/press/screenshot/content/html/network/dialogs/cookies/set_cookies/set_headers/evaluate/wait/back/status). Use snapshot refs for click/type. Pass identity (e.g. 'anon', 'user_a', 'admin') to isolate and persist cookies/localStorage/headers across step fragments.";
 
 export const PLAYWRIGHT_PARAMETERS = Type.Object({
   kind: Type.Literal("playwright"),
-  op: Type.String({ description: "goto|snapshot|click|type|press|screenshot|content|wait|back|status" }),
+  op: Type.String({
+    description:
+      "goto|snapshot|click|type|press|screenshot|content|html|network|dialogs|cookies|set_cookies|set_headers|evaluate|wait|back|status",
+  }),
   url: Type.Optional(Type.String()),
   ref: Type.Optional(Type.String()),
   selector: Type.Optional(Type.String()),
   text: Type.Optional(Type.String()),
   key: Type.Optional(Type.String()),
+  identity: Type.Optional(
+    Type.String({
+      description:
+        "Auth persona name (default 'default', e.g. 'anon', 'user_a', 'admin'); cookies/localStorage/headers persist across step fragments per identity",
+    }),
+  ),
+  headers: Type.Optional(
+    Type.Record(Type.String(), Type.String(), { description: "Extra HTTP headers for set_headers" }),
+  ),
+  cookies: Type.Optional(
+    Type.Array(
+      Type.Object({
+        name: Type.String(),
+        value: Type.String(),
+        url: Type.Optional(Type.String()),
+        domain: Type.Optional(Type.String()),
+        path: Type.Optional(Type.String()),
+        httpOnly: Type.Optional(Type.Boolean()),
+        secure: Type.Optional(Type.Boolean()),
+        sameSite: Type.Optional(
+          Type.Union([Type.Literal("Strict"), Type.Literal("Lax"), Type.Literal("None")]),
+        ),
+      }),
+    ),
+  ),
+  script: Type.Optional(Type.String({ description: "JS expression/function body for evaluate" })),
   timeout_ms: Type.Optional(Type.Number()),
   redirects: Type.Optional(Type.Array(Type.String())),
 });

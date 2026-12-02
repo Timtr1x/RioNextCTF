@@ -1,6 +1,21 @@
 import { createHash } from "node:crypto";
 import { DomainError } from "./errors.ts";
-import { ALLOWED_PROPOSAL_OPS, type CampaignState, type ProposalOp } from "./types.ts";
+import { ALLOWED_PROPOSAL_OPS, type CampaignState, type HypothesisTestSpec, type ProposalOp } from "./types.ts";
+
+/** Extract structured falsifiability fields from a fact's conditions object. */
+export function extractHypothesisTestSpec(conditions: unknown): HypothesisTestSpec | null {
+  if (!conditions || typeof conditions !== "object" || Array.isArray(conditions)) return null;
+  const c = conditions as Record<string, unknown>;
+  const target_surface = optTrimStr(c.target_surface);
+  const confirm_if = optTrimStr(c.confirm_if) ?? optTrimStr(c.confirmed_by);
+  const falsify_if = optTrimStr(c.falsify_if) ?? optTrimStr(c.falsified_by);
+  if (!target_surface && !confirm_if && !falsify_if) return null;
+  return {
+    ...(target_surface ? { target_surface } : {}),
+    ...(confirm_if ? { confirm_if } : {}),
+    ...(falsify_if ? { falsify_if } : {}),
+  };
+}
 
 /** Legacy default fingerprint: kind|method|question. Kept for merge compat. */
 export function legacyStepFingerprint(kind: string, methodFamily: string, question: string): string {
@@ -92,19 +107,50 @@ function parseOne(item: unknown, index: number): ProposalOp {
         expected_revision: typeof raw.expected_revision === "number" ? raw.expected_revision : undefined,
         reason: reqStr(raw, "reason"),
       };
-    case "propose_hypothesis":
+    case "propose_hypothesis": {
+      const baseConditions =
+        raw.conditions && typeof raw.conditions === "object" && !Array.isArray(raw.conditions)
+          ? { ...(raw.conditions as Record<string, unknown>) }
+          : {};
+      const fromCond = extractHypothesisTestSpec(baseConditions);
+      const target_surface = optTrimStr(raw.target_surface) ?? fromCond?.target_surface;
+      const confirm_if = optTrimStr(raw.confirm_if) ?? optTrimStr(raw.confirmed_by) ?? fromCond?.confirm_if;
+      const falsify_if = optTrimStr(raw.falsify_if) ?? optTrimStr(raw.falsified_by) ?? fromCond?.falsify_if;
+      const fact_key = optTrimStr(raw.fact_key);
+      const verify_method = optTrimStr(raw.verify_method);
+      if (target_surface) baseConditions.target_surface = target_surface;
+      if (confirm_if) baseConditions.confirm_if = confirm_if;
+      if (falsify_if) baseConditions.falsify_if = falsify_if;
       return {
         op,
         proposition: reqStr(raw, "proposition"),
         support_refs: strArr(raw, "support_refs"),
-        conditions: (raw.conditions as Record<string, unknown>) ?? {},
+        conditions: baseConditions,
+        ...(fact_key ? { fact_key } : {}),
+        ...(target_surface ? { target_surface } : {}),
+        ...(confirm_if ? { confirm_if } : {}),
+        ...(falsify_if ? { falsify_if } : {}),
+        ...(verify_method ? { verify_method } : {}),
       };
-    case "request_verification":
+    }
+    case "request_verification": {
+      const question = optTrimStr(raw.question);
+      const expRaw = Array.isArray(raw.expected_observations)
+        ? raw.expected_observations
+        : Array.isArray(raw.expectedObservations)
+          ? raw.expectedObservations
+          : undefined;
+      const expected_observations = expRaw
+        ? expRaw.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim())
+        : undefined;
       return {
         op,
         finding_or_fact_id: reqStr(raw, "finding_or_fact_id"),
         method: reqStr(raw, "method"),
+        ...(question ? { question } : {}),
+        ...(expected_observations && expected_observations.length > 0 ? { expected_observations } : {}),
       };
+    }
     case "propose_coverage_item":
       return {
         op,
@@ -185,6 +231,12 @@ function reqInt(raw: Record<string, unknown>, key: string): number {
     throw new DomainError("proposal_field", `${key} must be an integer`, "invalid_input");
   }
   return v;
+}
+
+function optTrimStr(v: unknown): string | undefined {
+  if (typeof v !== "string") return undefined;
+  const s = v.trim();
+  return s.length > 0 ? s : undefined;
 }
 
 function strArr(raw: Record<string, unknown>, key: string): string[] {

@@ -17,17 +17,23 @@ import {
 /**
  * Web zero-regression golden. Locks the things a Web campaign's model can see:
  * the generic execute prompt, the composed prompt for a pure web flag campaign,
- * the kali tool schemas, and the binary allowlist. The 2026-10 prompt split
- * (generic base + ctf/web briefs + env index) intentionally changed the two
- * prompt hashes; tool schemas and binary sets did not change. If a change here
- * is intentional (a real web contract change), update the constants in the
- * same commit and say why in the commit message. CTF skill references must not
- * leak into the web composition.
+ * the kali tool schemas, and the binary allowlist.
+ *
+ * 2026-11 pentest contract & LF normalization update:
+ * - Normalized CRLF -> LF in prompt/skill loaders for cross-platform hash stability.
+ * - Updated prompts/execute.txt, prompts/env-kali.txt, and Kali/Playwright tool
+ *   schemas for pentest assessment capabilities (/workspace/shared, 15s fast window,
+ *   Playwright identity sessions & inspection ops, search_memory, traffic_* tools).
+ * - Legacy web_binaries_sha256 and web_tool_allowlist_sha256 remain unchanged.
+ *
+ * If a change here is intentional (a real web contract change), update the
+ * constants in the same commit and say why in the commit message. CTF skill
+ * references must not leak into the web composition.
  */
 const GOLDEN = {
-  execute_prompt_sha256: "109055c98fc24154d1c1d75870ee7843dcff73255afaeb64015ac7628897ec4f",
-  web_execute_composed_sha256: "6ca5b0b0517bbdcb325a990e4d7f60f4ba5cef74e26b55c32e4b84f5658ced2d",
-  kali_tool_schema_sha256: "980846d077eb8408c42fc52387f0bf6a49441b21e7f668a46bdb7f62fb0ac074",
+  execute_prompt_sha256: "f39b1475b15d9c7cfe3d41fe2d563bede676edffc7dcfd1388ecf949e7543afd",
+  web_execute_composed_sha256: "5ac1678999241dc79a056932c7ec5c2872411b1cd7baf706fd503f884593aefc",
+  kali_tool_schema_sha256: "30db2d7c35b321ace1cf543f31831a815ae532359bea555b438b04119f8f4a22",
   web_binaries_sha256: "ba521f7738b958b8893ecbe80c2d205b4bba36604d568353bba709391ec1694b",
   web_tool_allowlist_sha256: "adf8cd7680b0c82cf96e7b61c4a10f060bd3e4848c0d016bea911d8a9f7ca25c",
 } as const;

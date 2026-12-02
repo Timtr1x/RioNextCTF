@@ -20,7 +20,8 @@ RUN mkdir -p /home/rionext /opt/rionext /opt/pw-browsers /workspace /var/log \
       xz-utils \
       iproute2 \
       iptables \
- && curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" \
+ && NODE_ARCH=$(if [ "$(uname -m)" = "aarch64" ]; then echo arm64; else echo x64; fi) \
+ && curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz" \
       | tar -xJ -C /usr/local --strip-components=1 \
  && apt-get clean \
  && rm -rf /var/lib/apt/lists/*
@@ -28,6 +29,7 @@ RUN mkdir -p /home/rionext /opt/rionext /opt/pw-browsers /workspace /var/log \
 COPY pw/package.json /opt/rionext/package.json
 COPY pw/pw-daemon.mjs /opt/rionext/pw-daemon.mjs
 COPY pw/pw-ctl.mjs /opt/rionext/pw-ctl.mjs
+COPY pw/traffic-proxy.mjs /opt/rionext/traffic-proxy.mjs
 WORKDIR /opt/rionext
 RUN npm install --omit=dev \
  && apt-get update \
@@ -50,7 +52,7 @@ RUN npm install --omit=dev \
       fonts-liberation \
       fonts-unifont \
  && npx playwright install chromium \
- && chmod 0755 /opt/rionext/pw-daemon.mjs /opt/rionext/pw-ctl.mjs \
+ && chmod 0755 /opt/rionext/pw-daemon.mjs /opt/rionext/pw-ctl.mjs /opt/rionext/traffic-proxy.mjs \
  && apt-get clean \
  && rm -rf /var/lib/apt/lists/*
 

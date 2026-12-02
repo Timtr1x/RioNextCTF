@@ -1,3 +1,4 @@
+import { dirname, join } from "node:path";
 import { Agent, type AgentEvent, type AgentTool } from "@earendil-works/pi-agent-core";
 import { Type, type TProperties } from "typebox";
 import { loadPrompt } from "../../context/builder.ts";
@@ -17,7 +18,7 @@ import type { ContextPack, WorkerFactory, WorkerRuntime } from "../../contracts/
 import { goalClaimReviewable } from "../../domain/completion.ts";
 import { DomainError } from "../../domain/errors.ts";
 import { newId } from "../../domain/ids.ts";
-import type { ReadSetEntry, RunLease, TaskOutcome, WorkerMode } from "../../domain/types.ts";
+import { ALLOWED_PROPOSAL_OPS, type ReadSetEntry, type RunLease, type TaskOutcome, type WorkerMode } from "../../domain/types.ts";
 import type { BudgetLedger } from "../../gateway/budget-ledger.ts";
 import { ingestToolOutputAsData, type ModelGateway, type ToolGateway } from "../../gateway/gateways.ts";
 import type { StorageService } from "../../storage/service.ts";
@@ -317,10 +318,58 @@ export class PiWorker implements WorkerRuntime {
         if (phase === "finalizing" && env) {
           return { block: true, reason: "finalizer_no_env_tools" };
         }
+        let admitArgs: unknown = toolCall.arguments;
+        if (toolCall.name === "traffic_replay") {
+          const p = (toolCall.arguments ?? {}) as {
+            traffic_id?: string;
+            method?: string;
+            url?: string;
+            headers?: Record<string, string>;
+            body?: string;
+            follow_redirects?: boolean;
+            timeout_ms?: number;
+          };
+          const wsHost = workspaceHostFor(this.deps.storage, lease.campaign_id);
+          let baseline: ReturnType<StorageService["getHttpTraffic"]> = null;
+          const tid = typeof p.traffic_id === "string" ? p.traffic_id.trim() : "";
+          if (tid.length > 0) {
+            baseline = this.deps.storage.getHttpTraffic(lease.campaign_id, tid, wsHost);
+            if (!baseline) {
+              return { block: true, reason: "traffic_not_found" };
+            }
+          }
+          const mergedMethod = (
+            typeof p.method === "string" && p.method.trim().length > 0
+              ? p.method.trim()
+              : (baseline?.method ?? "GET")
+          ).toUpperCase();
+          const mergedUrl =
+            typeof p.url === "string" && p.url.trim().length > 0 ? p.url.trim() : (baseline?.url ?? "");
+          if (!mergedUrl) {
+            return { block: true, reason: "url_required" };
+          }
+          const mergedHeaders = mergeReplayHeaders(baseline?.req_headers, p.headers);
+          const mergedBody =
+            p.body !== undefined
+              ? p.body
+              : baseline && baseline.req_body.length > 0
+                ? baseline.req_body
+                : undefined;
+          admitArgs = {
+            kind: "traffic_replay",
+            ...(tid ? { traffic_id: tid } : {}),
+            method: mergedMethod,
+            url: mergedUrl,
+            headers: mergedHeaders,
+            ...(mergedBody !== undefined ? { body: mergedBody } : {}),
+            ...(p.follow_redirects !== undefined ? { follow_redirects: p.follow_redirects } : {}),
+            ...(p.timeout_ms !== undefined ? { timeout_ms: p.timeout_ms } : {}),
+          };
+        }
         const terminal = toolCall.name === "finish_step" || toolCall.name === "finish_decision";
         const admitted = await this.toolGateway!.admit({
           name: toolCall.name,
-          args: toolCall.arguments,
+          args: admitArgs,
           lease,
           effect: env ? "unknown" : "pure",
           envTool: env,
@@ -339,7 +388,25 @@ export class PiWorker implements WorkerRuntime {
           .join("");
         const raw = text + JSON.stringify(result.details ?? {});
         ingestToolOutputAsData(this.deps.storage, lease.campaign_id, lease.run_id, raw, this.authority(lease));
-        const art = await this.deps.storage.putArtifact(lease.campaign_id, raw.slice(0, 200_000), "application/json", lease.run_id);
+        const candidateArtifactId =
+          result.details &&
+          typeof result.details === "object" &&
+          typeof (result.details as { artifact_id?: unknown }).artifact_id === "string"
+            ? (result.details as { artifact_id: string }).artifact_id
+            : null;
+        const existingArtifactId =
+          candidateArtifactId &&
+          candidateArtifactId.length > 0 &&
+          Boolean(
+            this.deps.storage.store.db
+              .prepare("SELECT 1 FROM artifacts WHERE id = ? AND campaign_id = ?")
+              .get(candidateArtifactId, lease.campaign_id),
+          )
+            ? candidateArtifactId
+            : null;
+        const artifactId =
+          existingArtifactId ??
+          (await this.deps.storage.putArtifact(lease.campaign_id, raw.slice(0, 200_000), "application/json", lease.run_id)).id;
         if (isEnvTool(toolCall.name)) {
           this.deps.storage.recordObservation({
             campaign_id: lease.campaign_id,
@@ -349,7 +416,7 @@ export class PiWorker implements WorkerRuntime {
             attempt_id: lease.run_id,
             subject: `tool_raw:${toolCall.name}`,
             body: { name: toolCall.name, arguments: toolCall.arguments, preview: text.slice(0, TOOL_STDOUT_PREVIEW) },
-            artifact_refs: [art.id],
+            artifact_refs: [artifactId],
             conditions: {},
             env_rev: String(
               (this.deps.storage.getWorld<LabWorld>(lease.campaign_id, { env_rev: "env-1" } as LabWorld) as LabWorld).env_rev ?? "env-1",
@@ -401,6 +468,18 @@ export class PiWorker implements WorkerRuntime {
     }
   }
 
+  /** Read the authoritative live lease deadline from SQLite (not the stale claim-time snapshot). */
+  private liveRunDeadlineMs(lease: RunLease): number {
+    try {
+      const row = this.deps.storage.getRun(lease.run_id);
+      const dbDeadline = Number(row.deadline_ms);
+      if (Number.isFinite(dbDeadline)) return dbDeadline;
+    } catch {
+      // Synthetic/unit-test leases without a DB row fall back to lease.deadline_ms.
+    }
+    return lease.deadline_ms;
+  }
+
   private classifyPrimaryExit(lease: RunLease): PrimaryStopTrigger {
     if (this.outcome && isSemanticDisposition(this.outcome.reason) && this.outcome.finish_requested) {
       return "finish_committed";
@@ -411,7 +490,7 @@ export class PiWorker implements WorkerRuntime {
     if (last?.stopReason === "aborted") return this.abortCtrl?.signal.aborted ? "cancelled" : "aborted";
     if (this.outcome?.reason === "protocol_error") return "model_error";
     const camp = this.deps.storage.getCampaign(lease.campaign_id);
-    if (Date.now() > lease.deadline_ms) return "deadline";
+    if (Date.now() > this.liveRunDeadlineMs(lease)) return "deadline";
     if (camp.spec.budget.deadline_ms != null && Date.now() > camp.spec.budget.deadline_ms) return "deadline";
     if (this.stopAfterTurnReason === "turn_cap") return "turn_cap";
     if (this.stopAfterTurnReason === "tool_cap") return "tool_cap";
@@ -427,7 +506,7 @@ export class PiWorker implements WorkerRuntime {
     if (!needsFinalizer(trigger)) return false;
     const camp = this.deps.storage.getCampaign(lease.campaign_id);
     if (camp.state === "cancelled" || camp.cancel_epoch > lease.cancel_epoch) return false;
-    if (Date.now() > lease.deadline_ms) return false;
+    if (Date.now() > this.liveRunDeadlineMs(lease)) return false;
     if (camp.spec.budget.deadline_ms != null && Date.now() > camp.spec.budget.deadline_ms) return false;
     const tokens = this.modelGateway?.finalizeReserveTokens() ?? cfg.max_output_tokens;
     if (!this.deps.budget.canAdmit(lease.campaign_id, 1, tokens, 0)) return false;
@@ -448,7 +527,7 @@ export class PiWorker implements WorkerRuntime {
     if (needsFinalizer(trigger)) {
       if (!this.deps.getFinalization().enabled) return "incomplete_protocol";
       const camp = this.deps.storage.getCampaign(lease.campaign_id);
-      if (Date.now() > lease.deadline_ms) return "budget";
+      if (Date.now() > this.liveRunDeadlineMs(lease)) return "budget";
       if (camp.spec.budget.deadline_ms != null && Date.now() > camp.spec.budget.deadline_ms) return "budget";
       const tokens = this.modelGateway?.finalizeReserveTokens() ?? this.deps.getFinalization().max_output_tokens;
       if (!this.deps.budget.canAdmit(lease.campaign_id, 1, tokens, 0)) return "budget";
@@ -694,14 +773,51 @@ export class PiWorker implements WorkerRuntime {
         }
       }
     };
+    const resolveInputRefEntries = (rawRefs: unknown): unknown => {
+      if (!Array.isArray(rawRefs)) return rawRefs;
+      const seen = new Set<string>();
+      const out: unknown[] = [];
+      for (const item of rawRefs) {
+        if (typeof item === "string") {
+          const id = item.trim();
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          out.push({ id, revision: s.entityRevisionFor(lease.campaign_id, id) ?? 0 });
+        } else if (item && typeof item === "object" && typeof (item as { id?: unknown }).id === "string") {
+          const entry = item as { id: string; revision?: unknown };
+          const id = entry.id.trim();
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          out.push({
+            id,
+            revision: typeof entry.revision === "number" ? entry.revision : (s.entityRevisionFor(lease.campaign_id, id) ?? 0),
+          });
+        } else {
+          out.push(item);
+        }
+      }
+      return out;
+    };
     /** Ops that adjust an existing entity need its revision. Fill from what the
-     *  run actually read; never silently use the latest database revision. */
+     *  run actually read; never silently use the latest database revision. Also
+     *  resolves bare string input_refs and target_id aliases for Decide ops. */
     const fillExpectedRevision = (op: unknown): unknown => {
       if (!op || typeof op !== "object") return op;
-      const o = op as Record<string, unknown>;
+      const o: Record<string, unknown> = { ...(op as Record<string, unknown>) };
+      if (Array.isArray(o.input_refs)) o.input_refs = resolveInputRefEntries(o.input_refs);
+      if (Array.isArray(o.inputRefs)) o.inputRefs = resolveInputRefEntries(o.inputRefs);
+      if (o.step && typeof o.step === "object") {
+        const st: Record<string, unknown> = { ...(o.step as Record<string, unknown>) };
+        if (Array.isArray(st.input_refs)) st.input_refs = resolveInputRefEntries(st.input_refs);
+        if (Array.isArray(st.inputRefs)) st.inputRefs = resolveInputRefEntries(st.inputRefs);
+        o.step = st;
+      }
+      if (o.op === "request_verification" && !o.finding_or_fact_id && typeof o.target_id === "string") {
+        o.finding_or_fact_id = o.target_id;
+      }
       const targetTable =
         o.op === "revise_step_priority" || o.op === "retire_step" ? "steps" : o.op === "retire_subgoal" ? "goals" : null;
-      if (!targetTable || typeof o.expected_revision === "number") return op;
+      if (!targetTable || typeof o.expected_revision === "number") return o;
       const idKey = targetTable === "steps" ? "step_id" : "goal_id";
       const id = typeof o[idKey] === "string" ? (o[idKey] as string) : "";
       const entry = this.readSetByKey.get(`${targetTable}:${id}`);
@@ -725,6 +841,96 @@ export class PiWorker implements WorkerRuntime {
         noteGraphReads(p.entity, result.items);
         return ok({ ...result, items: projectGraphItems(p.entity, result.items) });
       }),
+      tool(
+        "search_memory",
+        "Full-text search across campaign memory (observations, peer workers' raw tool traces, facts, and findings). Set exclude_current_run=true to search peer workers' traces and discoveries.",
+        Type.Object({
+          query: Type.String({ description: "search terms, URL path, header, error string, or identifier" }),
+          scope: Type.Optional(
+            Type.String({ description: "all (default) | observations | tool_traces | facts | findings" }),
+          ),
+          exclude_current_run: Type.Optional(
+            Type.Boolean({ description: "if true, exclude records from the current run so you only see peer workers' traces/discoveries" }),
+          ),
+          limit: Type.Optional(Type.Number({ description: "max items to return (1-50, default 15)" })),
+        }),
+        async (_id, params) => {
+          const p = params as {
+            query: string;
+            scope?: "all" | "observations" | "tool_traces" | "facts" | "findings";
+            exclude_current_run?: boolean;
+            limit?: number;
+          };
+          const result = s.searchMemory(lease.campaign_id, {
+            query: p.query,
+            scope: p.scope,
+            exclude_run_id: p.exclude_current_run ? lease.run_id : undefined,
+            limit: p.limit,
+          });
+          return ok(result);
+        },
+      ),
+      tool(
+        "traffic_search",
+        "Search recorded HTTP proxy and replayed traffic in this campaign (supports full-text search across URLs, paths, headers, and bodies, plus method/status/host/path_prefix/source filters).",
+        Type.Object({
+          query: Type.Optional(Type.String({ description: "search terms, URL path, header name/value, token, or response snippet" })),
+          method: Type.Optional(Type.String({ description: "filter by HTTP method (e.g. GET, POST)" })),
+          status: Type.Optional(Type.Number({ description: "filter by HTTP status code (e.g. 200, 403, 500)" })),
+          host: Type.Optional(Type.String({ description: "filter by host substring" })),
+          path_prefix: Type.Optional(Type.String({ description: "filter by URL path prefix (e.g. /api/)" })),
+          source: Type.Optional(Type.String({ description: "filter by source: proxy | replay" })),
+          limit: Type.Optional(Type.Number({ description: "max items to return (1-50, default 20)" })),
+        }),
+        async (_id, params) => {
+          const p = params as {
+            query?: string;
+            method?: string;
+            status?: number;
+            host?: string;
+            path_prefix?: string;
+            source?: string;
+            limit?: number;
+          };
+          const result = s.searchHttpTraffic(lease.campaign_id, p, workspaceHostFor(s, lease.campaign_id));
+          return ok(result);
+        },
+      ),
+      tool(
+        "traffic_get",
+        "Get the full HTTP request and response (headers and body) for a single recorded traffic_id in this campaign.",
+        Type.Object({
+          traffic_id: Type.String({ description: "traffic entry ID returned by traffic_search or traffic_replay" }),
+        }),
+        async (_id, params) => {
+          const p = params as { traffic_id: string };
+          const rec = s.getHttpTraffic(lease.campaign_id, p.traffic_id, workspaceHostFor(s, lease.campaign_id));
+          if (!rec) {
+            return {
+              content: [{ type: "text" as const, text: JSON.stringify({ error: "traffic_not_found", traffic_id: p.traffic_id }) }],
+              details: { error: "traffic_not_found", traffic_id: p.traffic_id },
+              isError: true,
+            };
+          }
+          return ok({
+            traffic_id: rec.id,
+            parent_id: rec.parent_id,
+            run_id: rec.run_id,
+            source: rec.source,
+            ts: rec.ts,
+            method: rec.method,
+            url: rec.url,
+            host: rec.host,
+            path: rec.path,
+            status: rec.status,
+            req_headers: rec.req_headers,
+            req_body: rec.req_body,
+            res_headers: rec.res_headers,
+            res_body: rec.res_body,
+            duration_ms: rec.duration_ms,
+          });
+        },
+      ),
       tool("artifact_read", "Read a byte slice of a saved original. If kali_run set truncated, pass artifact_id and next_offset to get the next chunk.", Type.Object({
         artifact_id: Type.String(),
         offset: Type.Optional(Type.Number()),
@@ -765,39 +971,124 @@ export class PiWorker implements WorkerRuntime {
     ];
     if (this.mode === "decide") {
       tools.push(
-        tool("propose_plan", "Submit typed plan. Decide cannot fetch URLs. Use propose_step so Execute can kali_run/playwright. Example: {\"operations\":[{\"op\":\"propose_step\",\"question\":\"GET the challenge homepage and record the HTML\",\"kind\":\"explore\",\"methodFamily\":\"http-probe\"}]}", Type.Object({
-          operations: Type.Array(Type.Unknown()),
-          no_change_reason: Type.Optional(Type.String()),
-        }), async (_id, params) => {
-          const p = params as { operations: unknown[]; no_change_reason?: string };
-          try {
-            const result = s.applyProposalBatch({
-              campaign_id: lease.campaign_id,
-              producer_id: lease.run_id,
-              submission_id: newId("sub"),
-              run_id: lease.run_id,
-              operations: Array.isArray(p.operations) ? p.operations.map(fillExpectedRevision) : p.operations,
-              no_change_reason: p.no_change_reason,
-              read_set: [...this.readSetByKey.values()],
-              reviewed_through_seq: context.manifest.graph_snapshot_seq,
-              authority: this.authority(lease),
-            });
-            return ok(result);
-          } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            return {
-              content: [{ type: "text" as const, text: JSON.stringify({ error: message, allowed_ops: ["propose_step"], hint: "Do not invent HTTP ops. propose_step then finish_decision." }) }],
-              details: { error: message },
-              isError: true,
-            };
-          }
-        }),
+        tool(
+          "propose_plan",
+          "Submit typed plan operations (Decide cannot execute HTTP/env tools directly; schedule steps for Execute). Supported ops: " +
+            "propose_step ({question, kind?, methodFamily?, goal_refs?, input_refs?, preconditions?, expectedObservations?, completionCriteria?, reopenRule?}), " +
+            "revise_step_priority ({step_id, priority}), " +
+            "retire_step ({step_id, reason}), " +
+            "propose_subgoal ({statement, parent_id, success_predicate_ref?}), " +
+            "retire_subgoal ({goal_id, reason}), " +
+            "propose_hypothesis ({proposition, support_refs, target_surface?, confirm_if?, falsify_if?, verify_method?, fact_key?, conditions?}), " +
+            "request_verification ({finding_or_fact_id (or target_id), method, question?, expected_observations?}), " +
+            "propose_coverage_item ({obligation, dimensions?, mandatory?}), " +
+            "recommend_state ({state, reason}). " +
+            "Example: {\"operations\":[{\"op\":\"propose_step\",\"question\":\"GET the challenge homepage and record the HTML\",\"kind\":\"explore\",\"methodFamily\":\"http-probe\"}]}",
+          Type.Object({
+            operations: Type.Array(
+              Type.Object(
+                {
+                  op: Type.String({
+                    description:
+                      "propose_step | revise_step_priority | retire_step | propose_subgoal | retire_subgoal | propose_hypothesis | request_verification | propose_coverage_item | recommend_state",
+                  }),
+                  question: Type.Optional(Type.String({ description: "propose_step: concrete investigative question for Execute | request_verification: explicit verify question (defaults to the hypothesis test criteria when targeting a fact)" })),
+                  kind: Type.Optional(Type.String({ description: "propose_step: explore | verify | acquire_prerequisite | reconcile" })),
+                  methodFamily: Type.Optional(Type.String({ description: "propose_step: method family slug (e.g. http-probe, sqli, idor, authz)" })),
+                  method_family: Type.Optional(Type.String({ description: "propose_step: alias for methodFamily" })),
+                  goal_refs: Type.Optional(Type.Array(Type.String(), { description: "propose_step: goal or subgoal ids this step advances" })),
+                  input_refs: Type.Optional(
+                    Type.Array(
+                      Type.Union([Type.String(), Type.Object({ id: Type.String(), revision: Type.Optional(Type.Number()) })]),
+                      { description: "propose_step: fact/observation/finding/coverage ids informing or tested by this step" },
+                    ),
+                  ),
+                  preconditions: Type.Optional(Type.Unknown({ description: "propose_step: predicate expression ({ op: 'all'|'any'|'atom', ... })" })),
+                  expectedObservations: Type.Optional(Type.Array(Type.String(), { description: "propose_step: expected observation subjects" })),
+                  completionCriteria: Type.Optional(Type.String({ description: "propose_step: condition that resolves the step" })),
+                  reopenRule: Type.Optional(Type.Unknown({ description: "propose_step: wake condition ({ kind: 'always'|'never'|'fact_key'|'env_revision'|'observation_subject', ... })" })),
+                  fingerprint: Type.Optional(Type.String({ description: "propose_step: optional explicit dedup fingerprint" })),
+                  step_id: Type.Optional(Type.String({ description: "revise_step_priority | retire_step: target step id (must have been read)" })),
+                  priority: Type.Optional(Type.Number({ description: "revise_step_priority: integer priority (lower runs earlier)" })),
+                  reason: Type.Optional(Type.String({ description: "retire_step | retire_subgoal | recommend_state: rationale" })),
+                  statement: Type.Optional(Type.String({ description: "propose_subgoal: subgoal objective statement" })),
+                  parent_id: Type.Optional(Type.String({ description: "propose_subgoal: parent goal id (e.g. root goal id)" })),
+                  success_predicate_ref: Type.Optional(Type.String({ description: "propose_subgoal: optional fact_key satisfying this subgoal" })),
+                  goal_id: Type.Optional(Type.String({ description: "retire_subgoal: subgoal id to retire (must have been read)" })),
+                  proposition: Type.Optional(Type.String({ description: "propose_hypothesis: derived hypothesis claim" })),
+                  support_refs: Type.Optional(Type.Array(Type.String(), { description: "propose_hypothesis: supporting observation/fact/artifact ids" })),
+                  fact_key: Type.Optional(Type.String({ description: "propose_hypothesis: optional semantic key (stays proposed until verified)" })),
+                  target_surface: Type.Optional(Type.String({ description: "propose_hypothesis: exact endpoint, path, parameter, file, or timing window to test" })),
+                  confirm_if: Type.Optional(Type.String({ description: "propose_hypothesis: concrete observable outcome that confirms the hypothesis" })),
+                  falsify_if: Type.Optional(Type.String({ description: "propose_hypothesis: concrete observable outcome that refutes the hypothesis" })),
+                  verify_method: Type.Optional(Type.String({ description: "propose_hypothesis: optional method family to atomically schedule a priority verify step testing this hypothesis" })),
+                  conditions: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: "propose_hypothesis: additional scope/auth conditions" })),
+                  finding_or_fact_id: Type.Optional(Type.String({ description: "request_verification: finding or fact/hypothesis id requiring independent verification" })),
+                  target_id: Type.Optional(Type.String({ description: "request_verification: alias for finding_or_fact_id" })),
+                  method: Type.Optional(Type.String({ description: "request_verification: verification method family (e.g. independent-reproduce, race-condition)" })),
+                  expected_observations: Type.Optional(Type.Array(Type.String(), { description: "request_verification | propose_step: expected observation list" })),
+                  obligation: Type.Optional(Type.String({ description: "propose_coverage_item: assessment coverage obligation name" })),
+                  dimensions: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "propose_coverage_item: coverage dimension tags" })),
+                  mandatory: Type.Optional(Type.Boolean({ description: "propose_coverage_item: whether testing this obligation is mandatory before close" })),
+                  state: Type.Optional(Type.String({ description: "recommend_state: suggested non-completed campaign state (e.g. blocked, plateau, awaiting_verify)" })),
+                },
+                { additionalProperties: true },
+              ),
+            ),
+            no_change_reason: Type.Optional(Type.String()),
+            planner_notes: Type.Optional(
+              Type.String({ description: "persistent multi-step attack chain todolist & ruled-out surfaces carried across Decide turns" }),
+            ),
+          }),
+          async (_id, params) => {
+            const p = params as { operations: unknown[]; no_change_reason?: string; planner_notes?: string };
+            try {
+              const result = s.applyProposalBatch({
+                campaign_id: lease.campaign_id,
+                producer_id: lease.run_id,
+                submission_id: newId("sub"),
+                run_id: lease.run_id,
+                operations: Array.isArray(p.operations) ? p.operations.map(fillExpectedRevision) : p.operations,
+                no_change_reason: p.no_change_reason,
+                read_set: [...this.readSetByKey.values()],
+                reviewed_through_seq: context.manifest.graph_snapshot_seq,
+                authority: this.authority(lease),
+              });
+              if (typeof p.planner_notes === "string" && p.planner_notes.trim().length > 0) {
+                s.savePlannerNotes(lease.campaign_id, lease.run_id, p.planner_notes, this.authority(lease));
+              }
+              return ok(result);
+            } catch (err) {
+              const message = err instanceof Error ? err.message : String(err);
+              return {
+                content: [
+                  {
+                    type: "text" as const,
+                    text: JSON.stringify({
+                      error: message,
+                      allowed_ops: [...ALLOWED_PROPOSAL_OPS],
+                      hint: "Do not invent HTTP ops. Use one of allowed_ops then finish_decision.",
+                    }),
+                  },
+                ],
+                details: { error: message, allowed_ops: [...ALLOWED_PROPOSAL_OPS] },
+                isError: true,
+              };
+            }
+          },
+        ),
         tool("finish_decision", "Finish decide run", Type.Object({
           summary: Type.String(),
           reviewed_note: Type.Optional(Type.String()),
+          planner_notes: Type.Optional(
+            Type.String({ description: "persistent multi-step attack chain todolist & ruled-out surfaces carried across Decide turns" }),
+          ),
         }), async (_id, params) => {
           s.markFinishRequested(lease.campaign_id, lease.run_id, lease.fence, this.authority(lease));
-          const p = params as { summary: string };
+          const p = params as { summary: string; planner_notes?: string };
+          if (typeof p.planner_notes === "string" && p.planner_notes.trim().length > 0) {
+            s.savePlannerNotes(lease.campaign_id, lease.run_id, p.planner_notes, this.authority(lease));
+          }
           this.outcome = this.makeOutcome(lease, "resolved", p.summary, true);
           return { ...ok({ finish: true }), terminate: true };
         }),
@@ -806,12 +1097,37 @@ export class PiWorker implements WorkerRuntime {
       tools.push(
         tool("submit_observation", "Submit observation", Type.Object({
           subject: Type.String(),
-          body: Type.Unknown(),
+          body: Type.Optional(Type.Unknown()),
           artifact_text: Type.Optional(Type.String()),
           conditions: Type.Optional(Type.Unknown()),
+          identity_ref: Type.Optional(Type.String({ description: "optional credential/role identity (e.g. anon, user_a, admin)" })),
         }), async (_id, params) => {
-          const p = params as { subject: string; body: unknown; artifact_text?: string; conditions?: Record<string, unknown> };
-          const art = await s.putArtifact(lease.campaign_id, JSON.stringify(p.body), "application/json", lease.run_id);
+          const p = params as {
+            subject: string;
+            body?: unknown;
+            artifact_text?: string;
+            conditions?: Record<string, unknown>;
+            identity_ref?: string;
+          };
+          const artifactRefs: string[] = [];
+          if (p.body !== undefined) {
+            const art = await s.putArtifact(lease.campaign_id, JSON.stringify(p.body) ?? "null", "application/json", lease.run_id);
+            artifactRefs.push(art.id);
+          }
+          if (typeof p.artifact_text === "string" && p.artifact_text.length > 0) {
+            const textArt = await s.putArtifact(lease.campaign_id, p.artifact_text, "text/plain", lease.run_id);
+            if (!artifactRefs.includes(textArt.id)) artifactRefs.push(textArt.id);
+          }
+          if (artifactRefs.length === 0) {
+            const fallback = await s.putArtifact(lease.campaign_id, "null", "application/json", lease.run_id);
+            artifactRefs.push(fallback.id);
+          }
+          const bodyValue =
+            p.body !== undefined
+              ? p.body
+              : typeof p.artifact_text === "string" && p.artifact_text.length > 0
+                ? { artifact_text_bytes: Buffer.byteLength(p.artifact_text, "utf8") }
+                : null;
           const result = s.recordObservation({
             campaign_id: lease.campaign_id,
             producer_id: lease.run_id,
@@ -819,14 +1135,15 @@ export class PiWorker implements WorkerRuntime {
             run_id: lease.run_id,
             attempt_id: lease.run_id,
             subject: p.subject,
-            body: p.body,
-            artifact_refs: [art.id],
+            body: bodyValue,
+            artifact_refs: artifactRefs,
             conditions: p.conditions ?? {},
             env_rev: String((s.getWorld<LabWorld>(lease.campaign_id, { env_rev: "env-1" } as LabWorld) as LabWorld).env_rev ?? "env-1"),
+            identity_ref: p.identity_ref,
             authority: this.authority(lease),
           });
           this.recordSubmit("obs", result.canonical_ids.observation_id);
-          return ok(result);
+          return ok({ ...result, artifact_refs: artifactRefs }, { artifact_id: artifactRefs[0] });
         }),
         tool("submit_fact", submitFactDescription(this.deps.storage, lease), Type.Object({
           proposition: Type.String(),
@@ -834,8 +1151,16 @@ export class PiWorker implements WorkerRuntime {
           support_refs: Type.Array(Type.String()),
           conditions: Type.Optional(Type.Unknown()),
           source_grade: Type.Optional(Type.String()),
+          identity_ref: Type.Optional(Type.String({ description: "optional credential/role identity under which this fact holds" })),
         }), async (_id, params) => {
-          const p = params as { proposition: string; fact_key?: string; support_refs: string[]; conditions?: Record<string, unknown>; source_grade?: "observed" | "derived" };
+          const p = params as {
+            proposition: string;
+            fact_key?: string;
+            support_refs: string[];
+            conditions?: Record<string, unknown>;
+            source_grade?: "observed" | "derived";
+            identity_ref?: string;
+          };
           const result = s.submitFact({
             campaign_id: lease.campaign_id,
             producer_id: lease.run_id,
@@ -846,6 +1171,7 @@ export class PiWorker implements WorkerRuntime {
             support_refs: p.support_refs,
             conditions: p.conditions ?? {},
             source_grade: p.source_grade,
+            identity_ref: p.identity_ref,
             authority: this.authority(lease),
           });
           this.recordSubmit("fact", result.canonical_ids.fact_id);
@@ -856,9 +1182,29 @@ export class PiWorker implements WorkerRuntime {
           evidence_refs: Type.Array(Type.String()),
           dedup_key: Type.String(),
           impact: Type.Optional(Type.String()),
+          severity: Type.Optional(Type.String({ description: "critical | high | medium | low | info" })),
+          cwe: Type.Optional(Type.String({ description: "e.g. CWE-89, CWE-79, CWE-639" })),
+          cvss: Type.Optional(Type.Number({ description: "CVSS base score 0.0-10.0" })),
+          scope: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: "affected asset, endpoint, parameter, method, or role" })),
+          conditions: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: "preconditions, auth context, or reproduction steps" })),
+          poc_ref: Type.Optional(Type.String({ description: "artifact_id or workspace script path for reproducible PoC" })),
+          reproduction: Type.Optional(Type.String({ description: "concise step-by-step reproduction command or request" })),
           model_confidence: Type.Optional(Type.Number()),
         }), async (_id, params) => {
-          const p = params as { claim: string; evidence_refs: string[]; dedup_key: string; impact?: string; model_confidence?: number };
+          const p = params as {
+            claim: string;
+            evidence_refs: string[];
+            dedup_key: string;
+            impact?: string;
+            severity?: string;
+            cwe?: string;
+            cvss?: number;
+            scope?: Record<string, unknown>;
+            conditions?: Record<string, unknown>;
+            poc_ref?: string;
+            reproduction?: string;
+            model_confidence?: number;
+          };
           const result = s.submitFinding({
             campaign_id: lease.campaign_id,
             producer_id: lease.run_id,
@@ -868,21 +1214,33 @@ export class PiWorker implements WorkerRuntime {
             evidence_refs: p.evidence_refs,
             dedup_key: p.dedup_key,
             impact: p.impact,
+            severity: p.severity,
+            cwe: p.cwe,
+            cvss: p.cvss,
+            scope: p.scope,
+            conditions: p.conditions,
+            poc_ref: p.poc_ref,
+            reproduction: p.reproduction,
             model_confidence: p.model_confidence,
             authority: this.authority(lease),
           });
           this.recordSubmit("find", result.canonical_ids.finding_id);
           return ok(result);
         }),
-        tool("propose_step", "Suggest a step. Only question is required: kind defaults to explore, method_family to the current step's family, and the fingerprint is generated from the canonical fields.", Type.Object({
+        tool("propose_step", "Suggest a step. Only question is required: kind defaults to explore, method_family to the current step's family, goal_refs to the root goal, and the fingerprint is generated from the canonical fields.", Type.Object({
           question: Type.String(),
           kind: Type.Optional(Type.String({ description: "explore (default) | verify | acquire_prerequisite | reconcile" })),
           method_family: Type.Optional(Type.String()),
           fingerprint: Type.Optional(Type.String()),
           preconditions: Type.Optional(Type.Unknown()),
+          goal_refs: Type.Optional(
+            Type.Array(Type.String(), {
+              description: "goal or subgoal ids this step advances (defaults to root goal)",
+            }),
+          ),
           input_refs: Type.Optional(
             Type.Array(Type.String(), {
-              description: "entity ids this step tests or verifies (e.g. a coverage obligation id); revisions are filled by the program",
+              description: "entity ids this step tests, verifies, or builds upon (supports multiple fact/observation/coverage ids); revisions are filled by the program",
             }),
           ),
           retry_reason: Type.Optional(Type.String()),
@@ -893,6 +1251,7 @@ export class PiWorker implements WorkerRuntime {
             method_family?: string;
             fingerprint?: string;
             preconditions?: unknown;
+            goal_refs?: string[];
             input_refs?: string[];
             retry_reason?: string;
           };
@@ -909,9 +1268,24 @@ export class PiWorker implements WorkerRuntime {
           }
           family = family || "generic";
           const root = s.store.db.prepare("SELECT id FROM goals WHERE campaign_id = ? AND is_root = 1").get(lease.campaign_id) as { id: string };
-          const goalRefs = [root.id];
+          const validGoalRefs =
+            Array.isArray(p.goal_refs) && p.goal_refs.length > 0
+              ? [...new Set(p.goal_refs.map((gid) => (typeof gid === "string" ? gid.trim() : "")))].filter(
+                  (gid) =>
+                    gid.length > 0 &&
+                    Boolean(
+                      s.store.db
+                        .prepare("SELECT 1 FROM goals WHERE id = ? AND campaign_id = ?")
+                        .get(gid, lease.campaign_id),
+                    ),
+                )
+              : [];
+          const goalRefs = validGoalRefs.length > 0 ? validGoalRefs : [root.id];
           const preconditions = (p.preconditions as never) ?? { op: "all", of: [] };
-          const inputRefs = (p.input_refs ?? []).map((id) => ({ id, revision: s.entityRevisionFor(lease.campaign_id, id) ?? 0 }));
+          const uniqueInputIds = [
+            ...new Set((p.input_refs ?? []).map((id) => (typeof id === "string" ? id.trim() : "")).filter((id) => id.length > 0)),
+          ];
+          const inputRefs = uniqueInputIds.map((id) => ({ id, revision: s.entityRevisionFor(lease.campaign_id, id) ?? 0 }));
           const fingerprint = s.stepFingerprintResolve(lease.campaign_id, {
             kind,
             methodFamily: family,
@@ -968,6 +1342,102 @@ export class PiWorker implements WorkerRuntime {
         tool("playwright", PLAYWRIGHT_DESCRIPTION, PLAYWRIGHT_PARAMETERS, async (_id, _params) => {
           return ok(await packKaliExec(s, lease, this.deps.kali?.takeLast(lease.run_id), "no_playwright_result"));
         }),
+        tool(
+          "traffic_replay",
+          "Replay an HTTP request (either from a recorded traffic_id with optional method/url/headers/body overrides, or a fresh request) through the in-scope Kali container curl client. Enforces egress allowlist on initial URL and every redirect hop.",
+          Type.Object({
+            traffic_id: Type.Optional(Type.String({ description: "optional baseline traffic_id to replay with overrides" })),
+            method: Type.Optional(Type.String({ description: "HTTP method override (default baseline method or GET)" })),
+            url: Type.Optional(Type.String({ description: "target URL override (required if traffic_id is omitted)" })),
+            headers: Type.Optional(
+              Type.Record(Type.String(), Type.String(), {
+                description: "HTTP headers to set/override (merged case-insensitively with baseline)",
+              }),
+            ),
+            body: Type.Optional(Type.String({ description: "request body override" })),
+            follow_redirects: Type.Optional(
+              Type.Boolean({ description: "follow up to 5 HTTP redirects with egress check on every hop (default false)" }),
+            ),
+            timeout_ms: Type.Optional(Type.Number({ description: "per-request timeout in milliseconds (default 15000)" })),
+          }),
+          async (_id, params) => {
+            const p = (params ?? {}) as { traffic_id?: string };
+            const last = this.deps.kali?.takeLast(lease.run_id);
+            if (!last) {
+              return {
+                content: [{ type: "text" as const, text: JSON.stringify({ error: "no_traffic_replay_result" }) }],
+                details: { error: "no_traffic_replay_result" },
+                isError: true,
+              };
+            }
+            interface ReplayReceipt {
+              ok?: boolean;
+              method?: string;
+              url?: string;
+              status?: number | null;
+              req_headers?: Record<string, string>;
+              req_body?: string;
+              res_headers?: Record<string, string>;
+              res_body?: string;
+              duration_ms?: number;
+              hops?: number;
+            }
+            let parsed: ReplayReceipt | null = null;
+            try {
+              parsed = JSON.parse(last.stdout) as ReplayReceipt;
+            } catch {
+              parsed = null;
+            }
+            if (!parsed || parsed.ok !== true) {
+              return ok(await packKaliExec(s, lease, last, "no_traffic_replay_result"));
+            }
+            const reqHeaders = parsed.req_headers ?? {};
+            const reqBody = parsed.req_body ?? "";
+            const resHeaders = parsed.res_headers ?? {};
+            const resBody = parsed.res_body ?? "";
+            const recorded = s.recordHttpTraffic(lease.campaign_id, {
+              run_id: lease.run_id,
+              parent_id: typeof p.traffic_id === "string" && p.traffic_id.trim() ? p.traffic_id.trim() : null,
+              source: "replay",
+              method: String(parsed.method ?? "GET"),
+              url: String(parsed.url ?? ""),
+              status: typeof parsed.status === "number" ? parsed.status : null,
+              req_headers: reqHeaders,
+              req_body: reqBody,
+              res_headers: resHeaders,
+              res_body: resBody,
+              duration_ms: typeof parsed.duration_ms === "number" ? parsed.duration_ms : 0,
+            });
+            const rawExchange = JSON.stringify(
+              {
+                traffic_id: recorded.id,
+                parent_id: recorded.parent_id,
+                method: recorded.method,
+                url: recorded.url,
+                status: recorded.status,
+                req_headers: reqHeaders,
+                req_body: reqBody,
+                res_headers: resHeaders,
+                res_body: resBody,
+                duration_ms: recorded.duration_ms,
+              },
+              null,
+              2,
+            );
+            const stored = await s.putArtifact(lease.campaign_id, rawExchange, "application/json", lease.run_id);
+            return ok({
+              traffic_id: recorded.id,
+              parent_id: recorded.parent_id,
+              method: recorded.method,
+              url: recorded.url,
+              status: recorded.status,
+              res_headers: resHeaders,
+              res_body_preview: resBody.slice(0, 8000),
+              duration_ms: recorded.duration_ms,
+              artifact_id: stored.id,
+            });
+          },
+        ),
         this.finishStepTool(lease, "primary"),
       );
     }
@@ -975,7 +1445,7 @@ export class PiWorker implements WorkerRuntime {
     if (this.mode === "execute") {
       const drop = isKaliProfile(camp.spec.execution_profile)
         ? new Set(["world_inspect", "world_act"])
-        : new Set(["kali_run", "kali_write", "playwright", "browser_fetch"]);
+        : new Set(["kali_run", "kali_write", "playwright", "browser_fetch", "traffic_replay"]);
       for (let i = tools.length - 1; i >= 0; i--) {
         if (drop.has(tools[i]!.name)) tools.splice(i, 1);
       }
@@ -994,8 +1464,15 @@ function tool(
   return { name, label: name, description, parameters, execute };
 }
 
-function ok(details: unknown): { content: { type: "text"; text: string }[]; details: unknown } {
-  return { content: [{ type: "text", text: JSON.stringify(details) }], details };
+function ok(
+  payload: unknown,
+  extraDetails?: Record<string, unknown>,
+): { content: { type: "text"; text: string }[]; details: unknown } {
+  const details =
+    extraDetails && payload && typeof payload === "object"
+      ? { ...(payload as Record<string, unknown>), ...extraDetails }
+      : extraDetails ?? payload;
+  return { content: [{ type: "text", text: JSON.stringify(payload) }], details };
 }
 
 async function packKaliExec(
@@ -1123,8 +1600,51 @@ function isEnvTool(name: string): boolean {
     name === "kali_run" ||
     name === "kali_write" ||
     name === "playwright" ||
-    name === "browser_fetch"
+    name === "browser_fetch" ||
+    name === "traffic_replay"
   );
+}
+
+function workspaceHostFor(storage: StorageService, campaignId: string): string | undefined {
+  return storage.store.path === ":memory:"
+    ? undefined
+    : join(dirname(storage.store.path), "workspace", campaignId);
+}
+
+const SKIP_REPLAY_BASELINE_HEADERS = new Set([
+  "host",
+  "content-length",
+  "connection",
+  "proxy-connection",
+  "transfer-encoding",
+  "keep-alive",
+  "accept-encoding",
+]);
+
+function mergeReplayHeaders(
+  baseline: Record<string, unknown> | undefined,
+  overrides: Record<string, string> | undefined,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (baseline && typeof baseline === "object") {
+    for (const [k, v] of Object.entries(baseline)) {
+      if (v === undefined || v === null) continue;
+      if (SKIP_REPLAY_BASELINE_HEADERS.has(k.toLowerCase())) continue;
+      out[k] = String(v);
+    }
+  }
+  if (overrides && typeof overrides === "object") {
+    for (const [k, v] of Object.entries(overrides)) {
+      const low = k.toLowerCase();
+      for (const existingKey of Object.keys(out)) {
+        if (existingKey.toLowerCase() === low) {
+          delete out[existingKey];
+        }
+      }
+      out[k] = String(v);
+    }
+  }
+  return out;
 }
 
 function baseOutcome(
