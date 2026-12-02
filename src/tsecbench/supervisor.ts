@@ -335,7 +335,7 @@ export class TSecSupervisor {
 
     let decision: StrategyDecision | null = null;
     if (this.opts.strategist && this.now() >= this.nextStrategyAt) {
-      decision = await this.opts.strategist.decide(input);
+      decision = await this.opts.strategist.decide(schedulingInput);
       this.nextStrategyAt = this.now() + (this.opts.strategyIntervalMs ?? 60_000);
       if (!decision) {
         this.log("strategy agent unavailable; using deterministic fallback for this review");
