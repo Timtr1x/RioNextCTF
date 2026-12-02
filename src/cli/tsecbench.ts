@@ -13,6 +13,8 @@ import { TSecSupervisor, type TSecSlotInfo } from "../tsecbench/supervisor.ts";
 export const TSEC_HELP = `RioNext TSecBench fully automatic mode
 
   rionext tsecbench run [--slots 3] [--workers 1] [--hint-after-minutes 15]
+                        [--rotate-after-minutes 20] [--activity-grace-minutes 5]
+                        [--max-stall-minutes 40] [--max-concurrent-execute N]
                         [--duration-minutes N] [--max-cycles 1000]
   rionext tsecbench status
   rionext tsecbench stop
@@ -177,6 +179,9 @@ export async function handleTSecBenchCommand(
   const slots = Number(flags.slots ?? 3);
   if (!Number.isInteger(slots) || slots < 1 || slots > 3) throw new Error("--slots must be an integer from 1 to 3");
   const hintAfterMs = minutesFlag(flags["hint-after-minutes"], 15, true) * 60_000;
+  const rotateAfterMs = minutesFlag(flags["rotate-after-minutes"], 20, true) * 60_000;
+  const activityGraceMs = minutesFlag(flags["activity-grace-minutes"], 5, true) * 60_000;
+  const maxStallMs = minutesFlag(flags["max-stall-minutes"], 40, true) * 60_000;
   const duration = flags["duration-minutes"] === undefined ? null : minutesFlag(flags["duration-minutes"], 1, false);
   const deadlineMs = duration == null ? null : Date.now() + duration * 60_000;
   const limits = {
@@ -210,6 +215,9 @@ export async function handleTSecBenchCommand(
     sharedKali,
     maxActive: slots,
     hintAfterMs,
+    stallTimeoutMs: rotateAfterMs,
+    activityGraceMs,
+    maxStallMs,
     deadlineMs,
     stateFile,
     stopFile,

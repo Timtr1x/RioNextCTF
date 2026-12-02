@@ -28,6 +28,10 @@ interface QuestionRecord {
   hint: string | null;
   resetCount: number;
   awarded: number;
+  /** Last newly accepted platform flag timestamp. */
+  progressAt: number | null;
+  /** Last meaningful campaign activity timestamp. */
+  lastActivityAt: number | null;
 }
 
 interface PersistedState {
@@ -58,6 +62,12 @@ export interface TSecSupervisorOptions {
   maxWrong?: number;
   maxCrashes?: number;
   hintAfterMs?: number;
+  /** Rotate only after this much no-score time (default 20 min; 0 disables). */
+  stallTimeoutMs?: number;
+  /** Allow recent meaningful activity to extend the stall window (default 5 min). */
+  activityGraceMs?: number;
+  /** Hard no-score ceiling even with activity (default 40 min). */
+  maxStallMs?: number;
   deadlineMs?: number | null;
   pollMs?: number;
   strategyIntervalMs?: number;
@@ -71,7 +81,16 @@ export interface TSecSupervisorOptions {
 }
 
 function emptyRecord(): QuestionRecord {
-  return { acceptedFlags: [], rejectedFlags: [], hintRequested: false, hint: null, resetCount: 0, awarded: 0 };
+  return {
+    acceptedFlags: [],
+    rejectedFlags: [],
+    hintRequested: false,
+    hint: null,
+    resetCount: 0,
+    awarded: 0,
+    progressAt: null,
+    lastActivityAt: null,
+  };
 }
 
 function errorCode(err: unknown): string {
@@ -161,6 +180,7 @@ export class TSecSupervisor {
           this.errors = 0;
           this.mergeBoard(questions);
           await this.reconcileCompleted();
+          await this.rotateStalled();
           const preferred = await this.reviewStrategy();
           await this.applyAutomaticHints();
           this.fill(preferred);
@@ -237,6 +257,43 @@ export class TSecSupervisor {
     return question.container_status !== "stopped" || this.leased.has(question.unique_code);
   }
 
+  /** Dynamic stall policy: wait for a minimum no-score interval, grant recent
+   *  meaningful activity a grace window, then rotate even if activity continues. */
+  private async rotateStalled(): Promise<void> {
+    const baseMs = this.opts.stallTimeoutMs ?? 20 * 60_000;
+    const graceMs = this.opts.activityGraceMs ?? 5 * 60_000;
+    const maxMs = this.opts.maxStallMs ?? Math.max(baseMs * 2, baseMs + graceMs);
+    if (baseMs <= 0 || maxMs <= 0) return;
+    const now = this.now();
+    for (const [code, slot] of this.slots) {
+      if (slot.info.phase === "submitting") continue;
+      const record = this.record(code);
+      const progressAt = record.progressAt ?? slot.info.startedAt;
+      if (now - slot.info.startedAt < baseMs || now - progressAt < baseMs) continue;
+      const handle = this.opts.runner.open(slot.info.campaignId);
+      let activityAt: number | null = null;
+      try {
+        activityAt = handle.activityAt();
+      } catch {
+        // Keep the previous activity timestamp when the campaign is unavailable.
+      } finally {
+        handle.close();
+      }
+      if (activityAt != null) record.lastActivityAt = Math.max(record.lastActivityAt ?? 0, activityAt);
+      const noProgressMs = now - progressAt;
+      const noActivityMs = now - (record.lastActivityAt ?? slot.info.startedAt);
+      if (noProgressMs < maxMs && noActivityMs < graceMs) continue;
+      slot.info.note = `rotating after ${Math.floor(noProgressMs / 1000)}s without score`;
+      this.log(
+        `rotate ${code}: no_score=${Math.floor(noProgressMs / 1000)}s no_activity=${Math.floor(noActivityMs / 1000)}s`,
+      );
+      this.quarantined.add(code);
+      this.closeRequested.add(code);
+      this.opts.runner.control().cancel(slot.info.campaignId);
+      await this.closeRemote(code);
+    }
+  }
+
   private async reviewStrategy(): Promise<string[]> {
     const input: StrategyInput = {
       now: this.now(),
@@ -268,6 +325,13 @@ export class TSecSupervisor {
         };
       }),
     };
+    const schedulingInput: StrategyInput = {
+      ...input,
+      challenges: input.challenges.filter((item) => {
+        const code = item.challenge.unique_code;
+        return !this.quarantined.has(code) && !this.closeRequested.has(code);
+      }),
+    };
 
     let decision: StrategyDecision | null = null;
     if (this.opts.strategist && this.now() >= this.nextStrategyAt) {
@@ -275,13 +339,13 @@ export class TSecSupervisor {
       this.nextStrategyAt = this.now() + (this.opts.strategyIntervalMs ?? 60_000);
       if (!decision) {
         this.log("strategy agent unavailable; using deterministic fallback for this review");
-        decision = deterministicStrategy(input);
+        decision = deterministicStrategy(schedulingInput);
       }
     } else if (!this.opts.strategist) {
-      decision = deterministicStrategy(input);
+      decision = deterministicStrategy(schedulingInput);
     }
     if (!decision) return this.preferredStarts;
-    this.preferredStarts = decision.start;
+    this.preferredStarts = decision.start.filter((code) => !this.quarantined.has(code) && !this.closeRequested.has(code));
     this.strategyRationale = decision.rationale;
 
     for (const code of decision.hint) await this.requestHint(code, "strategy_agent");
@@ -334,6 +398,8 @@ export class TSecSupervisor {
 
   private startSlot(question: TSecChallenge): void {
     const record = this.record(question.unique_code);
+    if (record.progressAt == null) record.progressAt = this.now();
+    if (record.lastActivityAt == null) record.lastActivityAt = this.now();
     const info: TSecSlotInfo = {
       uniqueCode: question.unique_code,
       campaignId: tsecCampaignId(question.unique_code),
@@ -590,6 +656,8 @@ export class TSecSupervisor {
 
     if (!record.acceptedFlags.includes(flag)) record.acceptedFlags.push(flag);
     record.awarded += result.awarded;
+    record.progressAt = this.now();
+    record.lastActivityAt = this.now();
     const current = this.seen.get(code);
     if (current) {
       current.correct_flag_count = result.correct_flag_count;

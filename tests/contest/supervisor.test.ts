@@ -82,6 +82,10 @@ class FakeHandle implements CampaignHandle {
   acceptPartial(text: string): void {
     this.camp.partialAccepts.push(text);
   }
+  activityAt(): number | null {
+    return null;
+  }
+
 
 
   reject(text: string): void {

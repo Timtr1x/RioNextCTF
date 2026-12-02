@@ -163,12 +163,14 @@ Finding 的确认只走定向验证：Decide 提 `request_verification` 生成�
 ```bash
 export BENCHMARK_TOKEN="<真实任务 token>"
 export BENCHMARK_BASE_URL="<跑分 API BASE_URL>"
-rionext tsecbench run --slots 3 --workers 1 --hint-after-minutes 15 --duration-minutes 120
+rionext tsecbench run --slots 3 --workers 2 --max-concurrent-execute 2 --hint-after-minutes 15 --rotate-after-minutes 20 --activity-grace-minutes 5 --max-stall-minutes 40
 ```
 
 Windows 对应 `.\rionext.cmd` 和 PowerShell 环境变量。凭据只从环境变量读取；`BENCHMARK_TOKEN` 只放在请求头，不写入日志。`run` 在调用任何跑分 API 之前，先且仅请求一次 `GET http://10.0.100.58`；必须返回 HTTP 200 且 JSON `status == "ok"`。超时、非 200、非 JSON 或状态不对都会立即退出，并提示重新连接靶场 VPN，不会尝试平台地址代替。
 
 督导按题目列表对账，`start → available → 解题 → submit → close`。同时最多 3 个活跃容器，`--slots` 只能在 1~3 内。`pending/stop_pending` 会通过列表接口复核；`start/close` 幂等重试，远端地址只在当前 start/close 生命周期内使用。题目可能有多个 flag：每次 correct 都更新进度，最后一枚才完成本地战役；重复提交返回 `duplicate` 会按平台进度对账，不会当成错答。环境损坏时按 `close → start` 重置并刷新 scope。
+
+`--workers 2 --max-concurrent-execute 2` 表示每题 2 个 Execute worker、每题宿主上限 2；3 题合计最多 6 条并行 Execute，仍受全局模型在途上限约束。`--rotate-after-minutes` 默认 20：运行至少 20 分钟且没有新增正确 flag 时开始评估；`--activity-grace-minutes` 默认 5：若最近 5 分钟仍有新的有效观察/步骤，则继续给时间；`--max-stall-minutes` 默认 40：即使持续活动，连续 40 分钟没有新分数也强制轮换。轮换会取消本地战役、关闭远端容器并把题目放入本次运行的隔离名单，自动尝试下一题。三个值都可独立调整，`--rotate-after-minutes 0` 关闭该兜底策略。
 
 提示由全自动策略控制，默认 15 分钟后且每题最多调用一次。`--hint-after-minutes 0` 取消时间门控。提示请求若结果不确定，不自动重试，避免重复扣分。配置 `strategist` 槽后，仅本模式会启用独立的策略 Agent：
 

@@ -24,6 +24,8 @@ export interface CampaignHandle {
   /** Proposition of the pending flag_recovered claim, when halted for verify. */
   pendingFlag(): string | null;
   recentHints(): string[];
+  /** Latest meaningful campaign activity timestamp, or null when unavailable. */
+  activityAt(): number | null;
   accept(): void;
   /** Accept one correct flag but keep a multi-flag campaign active. */
   acceptPartial(text: string): void;
@@ -128,6 +130,16 @@ class EngineCampaignHandle implements CampaignHandle {
   acceptPartial(text: string): void {
     this.engine.storage.acceptPartialGoalClaim(this.campaignId, text, { kind: "controller", id: "tsecbench" });
   }
+  activityAt(): number | null {
+    const row = this.engine.storage.store.db
+      .prepare(
+        "SELECT recorded_at FROM events WHERE campaign_id = ? AND (type LIKE 'observation%' OR type LIKE 'fact%' OR type LIKE 'step%' OR type LIKE 'checkpoint%' OR type LIKE 'finding%' OR type LIKE 'artifact%') ORDER BY seq DESC LIMIT 1",
+      )
+      .get(this.campaignId) as { recorded_at: string } | undefined;
+    const at = row ? Date.parse(row.recorded_at) : Number.NaN;
+    return Number.isFinite(at) ? at : null;
+  }
+
 
 
   reject(text: string): void {

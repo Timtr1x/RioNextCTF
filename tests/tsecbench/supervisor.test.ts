@@ -146,6 +146,7 @@ class FakeCampaign {
   pauses = 0;
   cancels = 0;
   kaliKills = 0;
+  activityAt: number | null = null;
   private readonly blockers = new Set<() => void>();
 
   constructor(readonly campaignId: string, private readonly behavior: StartBehavior) {}
@@ -156,6 +157,7 @@ class FakeCampaign {
   }
 
   async block(): Promise<void> {
+    if (this.state === "cancelled") return;
     const { promise, resolve } = promiseConstructor.withResolvers<void>();
     this.blockers.add(resolve);
     await promise;
@@ -190,7 +192,7 @@ class FakeRunner implements TSecRunner {
   private readonly campaigns = new Map<string, FakeCampaign>();
   private readonly behavior: StartBehavior;
 
-  constructor(behavior: StartBehavior = (campaign) => campaign.block()) {
+  constructor(behavior: StartBehavior = (campaign) => campaign.block(), private readonly activity?: () => number | null) {
     this.behavior = behavior;
   }
 
@@ -209,6 +211,7 @@ class FakeRunner implements TSecRunner {
       state: () => campaign.state,
       pendingFlag: () => campaign.pending,
       recentHints: () => [...campaign.hints],
+      activityAt: () => this.activity?.() ?? campaign.activityAt,
       accept: () => campaign.accept(),
       acceptPartial: (text) => campaign.acceptPartial(text),
       reject: (text) => {
@@ -439,4 +442,50 @@ test("restart re-accepts a persisted partial flag locally without another platfo
     records: Record<string, { acceptedFlags: string[] }>;
   };
   assert.deepEqual(persisted.records[code]?.acceptedFlags, ["flag{known}"]);
+});
+
+test("dynamic stall policy rotates only after grace when activity is absent", async () => {
+  const api = new FakeApi([question("A_STALLED"), question("Z_NEXT")]);
+  const runner = new FakeRunner();
+  let now = 0;
+  const supervisor = new TSecSupervisor(options(api, runner, {
+    maxActive: 1,
+    stallTimeoutMs: 100,
+    activityGraceMs: 40,
+    maxStallMs: 1000,
+    hintAfterMs: 100000,
+    now: () => now,
+    sleep: async () => {
+      now += 60;
+      await tick();
+    },
+    maxTicks: 8,
+  }));
+  await supervisor.run();
+  assert.ok(api.closeCalls.includes("A_STALLED"));
+  assert.ok(api.startCalls.includes("Z_NEXT"));
+  assert.ok(supervisor.snapshot().quarantined.includes("A_STALLED"));
+});
+
+test("dynamic stall policy lets recent activity defer rotation until the hard ceiling", async () => {
+  const api = new FakeApi([question("A_ACTIVE"), question("Z_NEXT")]);
+  let now = 0;
+  const runner = new FakeRunner(undefined, () => now);
+  const supervisor = new TSecSupervisor(options(api, runner, {
+    maxActive: 1,
+    stallTimeoutMs: 100,
+    activityGraceMs: 40,
+    maxStallMs: 180,
+    hintAfterMs: 100000,
+    now: () => now,
+    sleep: async () => {
+      now += 60;
+      await tick();
+    },
+    maxTicks: 8,
+  }));
+  await supervisor.run();
+  assert.ok(api.closeCalls.includes("A_ACTIVE"));
+  assert.ok(api.startCalls.includes("Z_NEXT"));
+  assert.ok(supervisor.snapshot().quarantined.includes("A_ACTIVE"));
 });
