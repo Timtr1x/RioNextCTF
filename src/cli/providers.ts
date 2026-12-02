@@ -119,7 +119,7 @@ export async function handleProviderCommand(
     return { model: model.name, available, report };
   }
   if (sub === "slots" || sub === "slot") {
-    if (flags.solver || flags.reflect || flags.visual || flags.triage || flags.manager || flags.none) {
+    if (flags.solver || flags.reflect || flags.visual || flags.triage || flags.manager || flags.strategist || flags.none) {
       for (const slot of SLOTS) {
         const v = flags[slot];
         if (typeof v === "string") cat.assignSlot(slot, v);

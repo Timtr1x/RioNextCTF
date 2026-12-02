@@ -78,7 +78,10 @@ export interface KaliSharedSpec {
   name: string;
   mountHost: string;
   containerRoot: string;
+  limits?: { memory?: string; cpus?: string };
 }
+
+export const DEFAULT_SHARED_LIMITS = { memory: "16g", cpus: "8" } as const;
 
 export interface KaliStartOpts {
   campaignId: string;
@@ -3286,11 +3289,42 @@ export function extractNetTargetsFromArgs(bin: string, args: string[]): string[]
   return [...out];
 }
 
+function nmapScanPorts(args: string[]): number[] {
+  const ports = new Set<number>();
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    let raw: string | undefined;
+    if (arg === "-p") raw = args[++i];
+    else if (arg.startsWith("-p") && !arg.startsWith("--") && arg.length > 2) raw = arg.slice(2).replace(/^=/, "");
+    if (!raw) continue;
+    for (const part of raw.split(",")) {
+      if (/^\d{1,5}$/.test(part)) {
+        const port = Number(part);
+        if (port >= 1 && port <= 65535) ports.add(port);
+        continue;
+      }
+      const range = part.match(/^(\d{1,5})-(\d{1,5})$/);
+      if (!range) continue;
+      const first = Number(range[1]);
+      const last = Number(range[2]);
+      if (first < 1 || last > 65535 || last < first || last - first > 256) continue;
+      for (let port = first; port <= last; port++) ports.add(port);
+    }
+  }
+  return [...ports];
+}
+
 function collectExecNetTargets(bin: string, args: string[], extraUrl?: string): string[] {
+  const targets = extractNetTargetsFromArgs(bin, args);
+  if (extraUrl) targets.unshift(extraUrl);
+  if (bin !== "nmap") return [...new Set(targets)];
+  const ports = nmapScanPorts(args);
+  if (ports.length === 0) return [...new Set(targets)];
   const out = new Set<string>();
-  if (extraUrl) out.add(extraUrl);
-  for (const t of extractNetTargetsFromArgs(bin, args)) {
-    out.add(t);
+  for (const target of targets) {
+    const hasPort = target.includes("://") || (target.startsWith("[") ? /\]:\d+$/.test(target) : /:\d+$/.test(target));
+    if (hasPort) out.add(target);
+    else for (const port of ports) out.add(`${target}:${port}`);
   }
   return [...out];
 }

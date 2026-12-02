@@ -1,5 +1,6 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { availableParallelism, totalmem } from "node:os";
 import { SharedKali } from "../contest/shared-kali.ts";
 import { ProviderCatalog } from "../provider/catalog.ts";
 import { resolveSlot } from "../provider/router.ts";
@@ -178,7 +179,11 @@ export async function handleTSecBenchCommand(
   const hintAfterMs = minutesFlag(flags["hint-after-minutes"], 15, true) * 60_000;
   const duration = flags["duration-minutes"] === undefined ? null : minutesFlag(flags["duration-minutes"], 1, false);
   const deadlineMs = duration == null ? null : Date.now() + duration * 60_000;
-  const shared = { name: SHARED_CONTAINER_NAME, mountHost: join(dir, "workspace") };
+  const limits = {
+    cpus: String(Math.max(1, Math.min(4, availableParallelism()))),
+    memory: `${Math.max(2, Math.min(6, Math.floor(totalmem() / 1024 ** 3)))}g`,
+  };
+  const shared = { name: SHARED_CONTAINER_NAME, mountHost: join(dir, "workspace"), limits };
   const runner = new TSecRunnerFactory(dir, {
     maxCycles: Number(flags["max-cycles"] ?? 1000) || 1000,
     shared,
@@ -187,7 +192,13 @@ export async function handleTSecBenchCommand(
     deadlineMs,
     onLog: log,
   });
-  const sharedKali = new SharedKali({ name: shared.name, mountHost: shared.mountHost, dataDir: dir, onLog: log });
+  const sharedKali = new SharedKali({
+    name: shared.name,
+    mountHost: shared.mountHost,
+    dataDir: dir,
+    limits,
+    onLog: log,
+  });
   const strategist = hasStrategistSlot(catalog) ? new TSecStrategyAgent(catalog) : undefined;
   log(strategist ? "strategy agent enabled (strategist slot)" : "no strategist slot; deterministic fully automatic strategy");
 

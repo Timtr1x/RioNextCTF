@@ -14,6 +14,7 @@ import { seedChallengeStep, specFromInput, specFromUrl, type LoadedRun } from ".
 import { fetchAttachment } from "../domain/attachment-fetch.ts";
 import type { ContestQuestion, FetchLike } from "./api.ts";
 import { campaignIdFor, planFor, type LaunchPlan } from "./plan.ts";
+import { DEFAULT_SHARED_LIMITS } from "../tools/kali-runtime.ts";
 
 export interface CampaignHandle {
   readonly campaignId: string;
@@ -60,7 +61,7 @@ export interface RunnerFactory {
 export interface EngineRunnerOptions {
   maxCycles?: number;
   /** Shared-container mode: all campaigns exec into this one container. */
-  shared?: { name: string; mountHost: string };
+  shared?: { name: string; mountHost: string; limits?: { memory?: string; cpus?: string } };
   /** Requested execute workers per question campaign (1-8, default 1). */
   workers?: number;
   /** CLI flags for runtime-config resolution (host limits). */
@@ -265,7 +266,9 @@ export class EngineRunnerFactory implements RunnerFactory {
     const engine = openEngineWithConfig(this.runtime, {
       silent: true,
       maxCycles: this.opts.maxCycles ?? 1000,
-      kaliShared: this.opts.shared,
+      kaliShared: this.opts.shared
+        ? { ...this.opts.shared, limits: this.opts.shared.limits ?? DEFAULT_SHARED_LIMITS }
+        : undefined,
       modelSemaphore: this.modelSemaphore,
     });
     return new EngineCampaignHandle(engine, campaignId, this.contestDir, Boolean(this.opts.shared));

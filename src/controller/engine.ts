@@ -26,7 +26,7 @@ import { FileEffectAdapter, type EffectAdapter } from "../tools/effect-adapter.t
 import type { ResolveFn } from "../tools/egress.ts";
 import { KaliEffectAdapter, RoutingEffectAdapter } from "../tools/kali-adapter.ts";
 import { resolveToolCapabilities } from "../tools/kali-profile.ts";
-import { KaliRuntime, containerName, type KaliStartOpts } from "../tools/kali-runtime.ts";
+import { DEFAULT_SHARED_LIMITS, KaliRuntime, containerName, type KaliStartOpts } from "../tools/kali-runtime.ts";
 import { ArtifactStore } from "../storage/artifacts.ts";
 import { backupStore, restoreStore, type BackupReport, type RestoreReport } from "../storage/backup.ts";
 import { Store } from "../storage/db.ts";
@@ -47,7 +47,7 @@ export interface EngineOptions {
   modelSemaphore?: Semaphore;
   /** Contest mode: all campaigns of this engine share one Kali container
    *  (mounts the workspace parent; per-campaign container root /workspace/<id>). */
-  kaliShared?: { name: string; mountHost: string };
+  kaliShared?: { name: string; mountHost: string; limits?: { memory?: string; cpus?: string } };
   pollWaitMs?: number;
   /** Sync-first fast window (ms) for async Kali scanners before auto-backgrounding (default 15_000). */
   kaliFastWindowMs?: number;
@@ -357,12 +357,16 @@ export class Engine {
     };
     if (runId) opts.runId = runId;
     if (this.options.kaliShared) {
+      const sharedLimits = this.options.kaliShared.limits ?? DEFAULT_SHARED_LIMITS;
+      opts.network = "bridge";
+      opts.limits = sharedLimits;
       // Contest mode: exec into the shared container; this campaign's
       // container-side root is /workspace/<campaignId>. Host paths unchanged.
       opts.shared = {
         name: this.options.kaliShared.name,
         mountHost: this.options.kaliShared.mountHost,
         containerRoot: `/workspace/${campaignId}`,
+        limits: sharedLimits,
       };
     }
     return opts;

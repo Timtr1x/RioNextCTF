@@ -77,3 +77,23 @@ test("CLI set updates name and key; rm deletes secrets", async () => {
   const secrets = JSON.parse(readFileSync(join(data, "provider-secrets.json"), "utf8")) as { keys: Record<string, string> };
   assert.equal(secrets.keys[added.id], undefined);
 });
+
+test("CLI assigns the TSecBench strategist slot explicitly", async () => {
+  const data = dir();
+  const provider = (await handleProviderCommand(
+    ["add"],
+    {
+      name: "Direct",
+      protocol: "OPENAI_CHAT_COMPLETIONS",
+      "base-url": "https://example.invalid/v1/chat/completions",
+      key: "sk-test",
+    },
+    data,
+  )) as { id: string };
+  const catalog = new ProviderCatalog(data);
+  const model = catalog.addModel({ provider_id: provider.id, name: "strategy-model" });
+  await handleProviderCommand(["slots"], { strategist: model.id }, data);
+  const assignment = catalog.slots().find((slot) => slot.slot === "strategist");
+  assert.equal(assignment?.provider_id, provider.id);
+  assert.equal(assignment?.model_id, model.id);
+});

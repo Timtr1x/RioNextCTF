@@ -7,7 +7,7 @@
  * replay silently no-op) and is maintained here only for parity.
  */
 import { join } from "node:path";
-import { KaliRuntime, collectAllowIps, systemLookup4, type KaliStartOpts } from "../tools/kali-runtime.ts";
+import { DEFAULT_SHARED_LIMITS, KaliRuntime, collectAllowIps, systemLookup4, type KaliStartOpts } from "../tools/kali-runtime.ts";
 
 export interface SharedKaliOptions {
   /** Container name, e.g. rionext-kali-contest. */
@@ -22,7 +22,6 @@ export interface SharedKaliOptions {
   onLog?: (line: string) => void;
 }
 
-export const DEFAULT_SHARED_LIMITS = { memory: "16g", cpus: "8" } as const;
 
 export class SharedKali {
   readonly name: string;
@@ -46,9 +45,14 @@ export class SharedKali {
       dataDir: this.opts.dataDir,
       allowAssets: unionAssets,
       // Per-campaign admission happens host-side; the box just needs egress.
-      network: unionAssets.length ? "allowlist" : "bridge",
+      network: "bridge",
       image: this.opts.image,
-      shared: { name: this.name, mountHost: this.opts.mountHost, containerRoot: "/workspace" },
+      shared: {
+        name: this.name,
+        mountHost: this.opts.mountHost,
+        containerRoot: "/workspace",
+        limits: this.opts.limits ?? DEFAULT_SHARED_LIMITS,
+      },
       limits: this.opts.limits ?? DEFAULT_SHARED_LIMITS,
     };
     this.kali.ensure(start);

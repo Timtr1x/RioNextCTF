@@ -6,6 +6,7 @@ import { test } from "node:test";
 import type { ContestQuestion, FetchLike } from "../../src/contest/api.ts";
 import { EngineRunnerFactory } from "../../src/contest/runner.ts";
 import { openEngine } from "../../src/controller/engine.ts";
+import { DEFAULT_SHARED_LIMITS } from "../../src/tools/kali-runtime.ts";
 import { ProviderCatalog } from "../../src/provider/catalog.ts";
 
 function tmp(): string {
@@ -97,6 +98,9 @@ test("two campaigns sharing one container keep their own capabilities and scope"
       // neither inherits the other's network scope
       assert.deepEqual(binOpts.allowAssets, []);
       assert.ok(webOpts.allowAssets.includes("site.example"));
+      assert.equal(webOpts.network, "bridge");
+      assert.deepEqual(webOpts.limits, DEFAULT_SHARED_LIMITS);
+      assert.deepEqual(webOpts.shared?.limits, DEFAULT_SHARED_LIMITS);
     } finally {
       engine.close();
     }

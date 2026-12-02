@@ -70,3 +70,23 @@ test("shared spec rejects a mount that collides with controller paths", () => {
     ),
   );
 });
+
+test("shared supervisor and per-campaign scopes have the same config fingerprint", () => {
+  const dir = tmp();
+  const limits = { memory: "6g", cpus: "4" };
+  const name = "rionext-kali-tsecbench";
+  const mountHost = join(dir, "workspace");
+  const supervisor = buildContainerSpec(baseOpts(dir, {
+    campaignId: "contest-shared",
+    network: "bridge",
+    shared: { name, mountHost, containerRoot: "/workspace", limits },
+    limits,
+  }));
+  const campaign = buildContainerSpec(baseOpts(dir, {
+    allowAssets: ["10.0.176.72:80"],
+    network: "allowlist",
+    shared: { name, mountHost, containerRoot: "/workspace/camp_t_b01", limits },
+    limits,
+  }));
+  assert.equal(campaign.fingerprint, supervisor.fingerprint);
+});

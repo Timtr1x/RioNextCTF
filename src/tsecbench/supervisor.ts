@@ -178,7 +178,7 @@ export class TSecSupervisor {
         }
         this.writeState();
         if (this.ticks >= (this.opts.maxTicks ?? Number.POSITIVE_INFINITY)) break;
-        await this.sleep(Math.min(this.opts.pollMs ?? 5000, 1000 * 2 ** Math.min(this.errors, 5)));
+        await this.sleep(Math.min((this.opts.pollMs ?? 5000) * 2 ** Math.min(this.errors, 5), 30_000));
       }
     } finally {
       this.stopped = true;
