@@ -88,6 +88,12 @@ Data dir: .rionext  (override --data-dir or RIONEXT_DATA)
 Only one campaign in the dir? omit [id].
 CLI reads dist/; after TypeScript changes run npx tsc -p tsconfig.json.
 
+Fully automatic TSecBench (VPN preflight, containers, all flag submits):
+
+  rionext tsecbench run [--slots 3] [--hint-after-minutes 15]
+  rionext tsecbench status|stop
+  Requires BENCHMARK_TOKEN and BENCHMARK_BASE_URL. No manual accept/reject.
+
 Start a live Kali flag or assessment campaign (solver slot, no spec file):
 
   rionext run --url http://authorized-target.example/

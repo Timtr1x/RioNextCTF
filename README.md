@@ -154,6 +154,37 @@ Finding 的确认只走定向验证：Decide 提 `request_verification` 生成�
 
 同一战役不要再开一个 `start`。正在跑的进程用的还是旧 `dist`。
 
+## TSecBench 全自动模式（tsecbench）
+
+这是独立跑分模式，不改旧 `contest` 的平台语义。全流程不需要人工 `accept/reject`，也不需要人工调用 `start/close/submit`；战役找到 flag 后由督导自动提交，判错自动续跑，部分正确自动继续找下一枚 flag，通关或停止时自动释放远端容器。
+
+先准备 Kali 镜像、solver 槽，以及两个环境变量：
+
+```bash
+export BENCHMARK_TOKEN="<真实任务 token>"
+export BENCHMARK_BASE_URL="<跑分 API BASE_URL>"
+rionext tsecbench run --slots 3 --workers 1 --hint-after-minutes 15 --duration-minutes 120
+```
+
+Windows 对应 `.\rionext.cmd` 和 PowerShell 环境变量。凭据只从环境变量读取；`BENCHMARK_TOKEN` 只放在请求头，不写入日志。`run` 在调用任何跑分 API 之前，先且仅请求一次 `GET http://10.0.100.58`；必须返回 HTTP 200 且 JSON `status == "ok"`。超时、非 200、非 JSON 或状态不对都会立即退出，并提示重新连接靶场 VPN，不会尝试平台地址代替。
+
+督导按题目列表对账，`start → available → 解题 → submit → close`。同时最多 3 个活跃容器，`--slots` 只能在 1~3 内。`pending/stop_pending` 会通过列表接口复核；`start/close` 幂等重试，远端地址只在当前 start/close 生命周期内使用。题目可能有多个 flag：每次 correct 都更新进度，最后一枚才完成本地战役；重复提交返回 `duplicate` 会按平台进度对账，不会当成错答。环境损坏时按 `close → start` 重置并刷新 scope。
+
+提示由全自动策略控制，默认 15 分钟后且每题最多调用一次。`--hint-after-minutes 0` 取消时间门控。提示请求若结果不确定，不自动重试，避免重复扣分。配置 `strategist` 槽后，仅本模式会启用独立的策略 Agent：
+
+```bash
+rionext provider slots --strategist mdl_xxx
+```
+
+Agent 无工具、只看题单元数据和进度，输出 `start/hint/reset/close` 决策；平台调用与硬限制仍由确定性督导执行。模型调用失败或槽位为空时自动退回确定性选题和时间门控，不等待人工。Agent 不接收旧 contest 模式，也不影响普通战役。
+
+`--duration-minutes` 设总墙钟时限；平台返回任务结束的 `invalid_state` 时也会停止并关闭。状态在 `<data-dir>/tsecbench/state.json`，记录已接受/已拒绝 flag、提示和重置次数；进程重启后以平台题单为准恢复。常用命令：
+
+```bash
+rionext tsecbench status       # pid、活跃题、进度、得分、策略理由
+rionext tsecbench stop         # 写 STOP；运行中的督导自动取消并 close
+```
+
 ## 比赛模式（contest）
 
 接春秋 AI 智能体解题赛平台。开赛那天不用守在电脑前手动建战役。一个督导进程盯着平台题单，自动选题、开战役、交 flag，判错了让战役接着打。命令就四条：

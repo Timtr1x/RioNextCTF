@@ -19,6 +19,7 @@ import {
 import { formatList, formatProgress, formatStatus, formatVerify } from "./format.ts";
 import { KALI_HELP, handleKaliCommand } from "./kali.ts";
 import { CONTEST_HELP, handleContestCommand } from "./contest.ts";
+import { TSEC_HELP, handleTSecBenchCommand } from "./tsecbench.ts";
 import { PROVIDER_HELP, handleProviderCommand } from "./providers.ts";
 
 function dataDir(flags: Record<string, string | boolean>): string {
@@ -158,6 +159,10 @@ function printHelp(topic?: string): void {  if (topic === "provider" || topic ==
     console.log(CONTEST_HELP);
     return;
   }
+  if (topic === "tsecbench") {
+    console.log(TSEC_HELP);
+    return;
+  }
   console.log(HELP);
 }
 
@@ -190,8 +195,8 @@ async function main(): Promise<void> {
     return;
   }
   if (cmd === "help" && typeof flags.url === "string") cmd = "run";
-  // --workers is honored by run/create/start/contest only; elsewhere it must
-  // fail loudly instead of being silently ignored (U12).
+  // --workers is honored by run/create/start and automatic platform modes.
+  // Elsewhere it must fail loudly instead of being silently ignored (U12).
   let workers: number | null = null;
   try {
     workers = parseWorkersFlag(flags);
@@ -200,8 +205,8 @@ async function main(): Promise<void> {
     process.exitCode = 2;
     return;
   }
-  if (workers != null && !["run", "create", "start", "contest"].includes(String(cmd))) {
-    console.error(`--workers is not supported for ${String(cmd)}; use it with run/create/start/contest`);
+  if (workers != null && !["run", "create", "start", "contest", "tsecbench"].includes(String(cmd))) {
+    console.error(`--workers is not supported for ${String(cmd)}; use it with run/create/start/contest/tsecbench`);
     process.exitCode = 2;
     return;
   }
@@ -346,6 +351,24 @@ async function main(): Promise<void> {
     }
     try {
       await handleContestCommand(positional, flags, dir);
+    } catch (err) {
+      if (err instanceof DomainError) {
+        console.error(`${err.code}: ${err.message}`);
+        process.exitCode = 2;
+      } else {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exitCode = 1;
+      }
+    }
+    return;
+  }
+  if (cmd === "tsecbench") {
+    if (flags.help || positional[0] === "help" || positional[0] === "?") {
+      console.log(TSEC_HELP);
+      return;
+    }
+    try {
+      await handleTSecBenchCommand(positional, flags, dir);
     } catch (err) {
       if (err instanceof DomainError) {
         console.error(`${err.code}: ${err.message}`);

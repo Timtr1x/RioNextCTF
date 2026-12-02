@@ -11,8 +11,9 @@ const SLOT_LABELS: Record<string, string> = {
   visual: "视觉",
   triage: "Triage",
   manager: "Manager",
+  strategist: "Strategist",
 };
-const SLOT_ORDER = ["solver", "reflect", "visual", "triage", "manager"];
+const SLOT_ORDER = ["solver", "reflect", "visual", "triage", "manager", "strategist"];
 
 export function Models(): JSX.Element {
   const { openModal } = useStore();

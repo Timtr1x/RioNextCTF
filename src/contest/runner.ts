@@ -24,6 +24,8 @@ export interface CampaignHandle {
   pendingFlag(): string | null;
   recentHints(): string[];
   accept(): void;
+  /** Accept one correct flag but keep a multi-flag campaign active. */
+  acceptPartial(text: string): void;
   /** Reject the pending claim (dispute + anti-resubmit hint + back to active). */
   reject(text: string): void;
   hint(text: string): void;
@@ -122,6 +124,10 @@ class EngineCampaignHandle implements CampaignHandle {
   accept(): void {
     this.engine.verifyGoal(this.campaignId, { accept: true });
   }
+  acceptPartial(text: string): void {
+    this.engine.storage.acceptPartialGoalClaim(this.campaignId, text, { kind: "controller", id: "tsecbench" });
+  }
+
 
   reject(text: string): void {
     this.engine.storage.rejectGoalClaim(this.campaignId, text, { kind: "controller", id: "contest" });
@@ -216,9 +222,6 @@ export class EngineRunnerFactory implements RunnerFactory {
     const plan = planFor(q);
     if (plan.type === "blocked") throw invalidInput("contest_unlaunchable", plan.reason);
     const id = campaignIdFor(q);
-    const engine = this.controlEngineGet();
-    mkdirSync(join(this.contestDir, "workspace", id), { recursive: true });
-    if (campaignExists(engine, id)) return { campaignId: id, created: false };
     let loaded: LoadedRun;
     if (plan.type === "url") {
       loaded = { spec: specFromUrl(plan.url, this.contestDir, id) };
@@ -238,13 +241,21 @@ export class EngineRunnerFactory implements RunnerFactory {
         { containerRoot: this.opts.shared ? `/workspace/${id}` : undefined },
       );
     }
+    return this.createPreparedCampaign(id, loaded, plan.type === "url" ? plan.url : "attachment input");
+  }
+
+  /** Shared by platform adapters that build their own spec and seed step. */
+  createPreparedCampaign(id: string, loaded: LoadedRun, detail = "platform input"): PreparedCampaign {
+    const engine = this.controlEngineGet();
+    mkdirSync(join(this.contestDir, "workspace", id), { recursive: true });
+    if (campaignExists(engine, id)) return { campaignId: id, created: false };
     if (this.opts.workers != null) {
       const spec = loaded.spec as { execution_policy?: { max_execute_workers?: number } };
       spec.execution_policy = { ...spec.execution_policy, max_execute_workers: this.opts.workers };
     }
     engine.createCampaign(loaded.spec);
     if (loaded.seed) seedChallengeStep(engine.storage, id, loaded.seed);
-    this.log(`campaign prepared: ${id} (${plan.type === "url" ? plan.url : "attachment input"})`);
+    this.log(`campaign prepared: ${id} (${detail})`);
     return { campaignId: id, created: true };
   }
 

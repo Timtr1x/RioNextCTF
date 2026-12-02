@@ -24,7 +24,7 @@ export const PROVIDER_HELP = `rionext provider
   model add --provider <prv> --name <model> [--context N] [--max-output N] [--vision]
   model rm --model <mdl|name>
   test --provider <prv> --model <mdl|name>
-  slots [--solver mdl_...] [--visual mdl_...] [--reflect none]
+  slots [--solver mdl_...] [--visual mdl_...] [--reflect none] [--strategist mdl_...]
   ui [--port 7780]             optional local page; CLI covers the same actions
 
 Keys stay in .rionext/provider-secrets.json. Commands never print the secret.

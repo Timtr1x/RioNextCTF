@@ -19,6 +19,7 @@ interface FakeCampaign {
   rejects: string[];
   hints: string[];
   accepts: number;
+  partialAccepts: string[];
   pauses: number;
   kills: number;
   cancels: number;
@@ -32,6 +33,7 @@ function newCampaign(rounds: Round[]): FakeCampaign {
     openCount: 0,
     rejects: [],
     hints: [],
+    partialAccepts: [],
     accepts: 0,
     pauses: 0,
     kills: 0,
@@ -77,6 +79,10 @@ class FakeHandle implements CampaignHandle {
   accept(): void {
     this.camp.accepts++;
   }
+  acceptPartial(text: string): void {
+    this.camp.partialAccepts.push(text);
+  }
+
 
   reject(text: string): void {
     this.camp.rejects.push(text);

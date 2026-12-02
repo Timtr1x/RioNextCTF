@@ -6,7 +6,7 @@ export const PROTOCOLS = [
 
 export type Protocol = (typeof PROTOCOLS)[number];
 
-export const SLOTS = ["solver", "reflect", "visual", "triage", "manager"] as const;
+export const SLOTS = ["solver", "reflect", "visual", "triage", "manager", "strategist"] as const;
 export type SlotName = (typeof SLOTS)[number];
 
 export const SLOT_LABELS: Record<SlotName, string> = {
@@ -15,6 +15,7 @@ export const SLOT_LABELS: Record<SlotName, string> = {
   visual: "视觉",
   triage: "Triage",
   manager: "Manager",
+  strategist: "Strategist",
 };
 
 export interface ProviderRecord {

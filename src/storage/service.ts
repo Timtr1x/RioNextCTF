@@ -560,6 +560,64 @@ export class StorageService {
       this.bumpProgress(campaignId);
     });
   }
+  /** Record an externally accepted flag without satisfying the root goal yet.
+   *  Multi-flag platforms use this between partial progress and final accept. */
+  acceptPartialGoalClaim(campaignId: string, text: string, actor: Actor, factId?: string): { proposition: string } {
+    return this.store.transaction(() => {
+      const camp = this.getCampaign(campaignId);
+      const key = camp.spec.root_goal.success_predicate_ref;
+      const target =
+        factId ??
+        (this.store.db
+          .prepare(
+            "SELECT id FROM facts WHERE campaign_id = ? AND fact_key = ? AND epistemic_status = 'proposed' ORDER BY created_seq DESC LIMIT 1",
+          )
+          .get(campaignId, key) as { id: string } | undefined)?.id;
+      if (!target) throw invalidInput("no_goal_claim", "no pending success-predicate fact to accept partially");
+      const row = this.store.db
+        .prepare("SELECT proposition, fact_key FROM facts WHERE id = ? AND campaign_id = ?")
+        .get(target, campaignId) as { proposition: string; fact_key: string | null } | undefined;
+      if (!row || row.fact_key !== key) throw invalidInput("not_goal_claim", "fact is not the campaign success predicate");
+      const seq = this.appendEvent(
+        campaignId,
+        "control.changed",
+        { command: "goal_verdict", verdict: "accepted_partial", fact_id: target },
+        actor,
+      );
+      this.store.db
+        .prepare(
+          "UPDATE facts SET fact_key = ?, epistemic_status = 'accepted', source_grade = 'verified', validity = 'current', revision = revision + 1, updated_seq = ? WHERE id = ?",
+        )
+        .run(`${key}_partial`, seq, target);
+      this.store.db
+        .prepare(
+          "UPDATE facts SET epistemic_status = 'disputed', validity = 'stale', revision = revision + 1 WHERE campaign_id = ? AND fact_key = ? AND id != ? AND epistemic_status = 'proposed'",
+        )
+        .run(campaignId, key, target);
+      const hint =
+        `Platform accepted this flag as partial progress. It is correct, already scored, and must not be resubmitted. ` +
+        `More flags remain. Submitted claim: ${row.proposition}. ${text.trim()} Continue searching for a different flag.`;
+      const hintSeq = this.appendEvent(
+        campaignId,
+        "control.changed",
+        { command: "hint", text: hint, verdict: "accepted_partial", fact_id: target },
+        actor,
+      );
+      this.markRequested(campaignId, hintSeq);
+      this.bumpProgress(campaignId);
+      if (camp.state === "awaiting_verify") {
+        transitionCampaign(camp.state, "active");
+        this.store.db
+          .prepare("UPDATE campaigns SET state = ?, admission_open = 1, epoch = epoch + 1, updated_at = ? WHERE id = ?")
+          .run("active", nowIso(), campaignId);
+        this.appendEvent(campaignId, "campaign.state_changed", { from: camp.state, to: "active" }, actor);
+      } else {
+        this.store.db.prepare("UPDATE campaigns SET epoch = epoch + 1, updated_at = ? WHERE id = ?").run(nowIso(), campaignId);
+      }
+      return { proposition: row.proposition };
+    });
+  }
+
 
   rejectGoalClaim(campaignId: string, text: string, actor: Actor, factId?: string): { proposition: string } {
     return this.store.transaction(() => {
